@@ -46,11 +46,13 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AccountBalance
 import androidx.compose.material.icons.filled.AcUnit
 import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.FlashOff
 import androidx.compose.material.icons.filled.FlashOn
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.TextFields
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.mutableFloatStateOf
@@ -761,8 +763,8 @@ private fun TopFloatingBar(
     modifier = Modifier.wrapContentSize()
   ) {
     Row(
-      modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
-      horizontalArrangement = Arrangement.spacedBy(16.dp),
+      modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+      horizontalArrangement = Arrangement.spacedBy(8.dp),
       verticalAlignment = Alignment.CenterVertically
     ) {
       // 1. Flash Icon Button (Lightning bolt)
@@ -778,13 +780,12 @@ private fun TopFloatingBar(
 
       // 2. Freeze / Unfreeze White Pill Button (Pause icon + Snowflake icon side-by-side)
       Surface(
-        color = Color.White,
+        onClick = onToggleFreeze,
         shape = RoundedCornerShape(50.dp),
-        modifier = Modifier
-          .clickable(onClick = onToggleFreeze)
-          .padding(horizontal = 14.dp, vertical = 7.dp)
+        color = Color.White
       ) {
         Row(
+          modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp),
           horizontalArrangement = Arrangement.spacedBy(6.dp),
           verticalAlignment = Alignment.CenterVertically
         ) {
@@ -792,46 +793,55 @@ private fun TopFloatingBar(
             imageVector = if (isFrozen) Icons.Filled.PlayArrow else Icons.Filled.Pause,
             contentDescription = "Pause",
             tint = Color.Black,
-            modifier = Modifier.size(18.dp)
+            modifier = Modifier.size(20.dp)
           )
           Icon(
             imageVector = Icons.Filled.AcUnit,
             contentDescription = "Freeze Snowflake",
             tint = if (isFrozen) Color(0xFF007AFF) else Color.Black,
-            modifier = Modifier.size(18.dp)
+            modifier = Modifier.size(20.dp)
           )
         }
       }
 
-      // 2b. Printed / handwriting mode
+      // 2b. Printed / handwriting mode (Icons)
       Surface(
-        color = if (isHandwriting) Color(0xFF007AFF) else Color(0xFF333338),
+        onClick = onToggleHandwriting,
+        enabled = !isFrozen,
         shape = RoundedCornerShape(50.dp),
-        modifier = Modifier
-          .clickable(enabled = !isFrozen, onClick = onToggleHandwriting)
-          .padding(horizontal = 14.dp, vertical = 8.dp)
+        color = if (isHandwriting) Color(0xFF007AFF) else Color(0xFF333338)
       ) {
-        Text(
-          text = if (isHandwriting) "Pen" else "Print",
-          style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
-          color = Color.White
-        )
+        Box(
+          modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp),
+          contentAlignment = Alignment.Center
+        ) {
+          Icon(
+            imageVector = if (isHandwriting) Icons.Filled.Edit else Icons.Filled.TextFields,
+            contentDescription = if (isHandwriting) "Handwriting mode" else "Printed text mode",
+            tint = Color.White,
+            modifier = Modifier.size(20.dp)
+          )
+        }
       }
 
       // 3. Zoom Pill Button (1.0x)
       if (maxZoomRatio > 1f) {
         Surface(
-          color = Color(0xFF333338),
+          onClick = onToggleZoom,
+          enabled = !isFrozen,
           shape = RoundedCornerShape(50.dp),
-          modifier = Modifier
-            .clickable(enabled = !isFrozen, onClick = onToggleZoom)
-            .padding(horizontal = 14.dp, vertical = 8.dp)
+          color = Color(0xFF333338)
         ) {
-          Text(
-            text = String.format(Locale.US, "%.1fx", zoomRatio),
-            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
-            color = Color.White
-          )
+          Box(
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp),
+            contentAlignment = Alignment.Center
+          ) {
+            Text(
+              text = String.format(Locale.US, "%.1fx", zoomRatio),
+              style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+              color = Color.White
+            )
+          }
         }
       }
 
