@@ -325,7 +325,10 @@ class FrameVoter(
     for (frame in history) {
       for ((number, candidate) in frame) {
         counts[number] = (counts[number] ?: 0) + 1
-        latest[number] = candidate // later frames overwrite earlier ones
+        val prev = latest[number]
+        if (prev == null || candidate.confidence.ordinal < prev.confidence.ordinal) {
+          latest[number] = candidate
+        }
       }
     }
 
