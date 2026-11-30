@@ -47,7 +47,11 @@ object DigitSegmenter {
   private const val PAD = 4
   private const val MIN_CONTRAST = 14
 
-  fun segment(strip: GrayStrip, expected: IntRange = 10..11): Segmentation {
+  /**
+   * @param expected how many characters the strip should hold (10..11 for an account number). Pass null
+   *                 for text of unknown length (a bank name): then nothing is split or merged by count.
+   */
+  fun segment(strip: GrayStrip, expected: IntRange? = 10..11): Segmentation {
     val w = strip.width
     val h = strip.height
     if (w < 20 || h < 20) return Segmentation(emptyList(), emptyList(), "strip too small")
@@ -74,9 +78,9 @@ object DigitSegmenter {
     blobs = main.sortedBy { it.left }
 
     blobs = mergeBrokenDigits(blobs, refH)
-    blobs = adjustCount(blobs, refH, expected)
+    if (expected != null) blobs = adjustCount(blobs, refH, expected)
 
-    val note = if (blobs.size in expected) null else "found ${blobs.size} digit shapes, expected $expected"
+    val note = if (expected == null || blobs.size in expected) null else "found ${blobs.size} digit shapes, expected $expected"
     return Segmentation(
       crops = blobs.map { toCrop(it) },
       boxes = blobs.map { DigitBox(it.left, it.top, it.right, it.bottom) },
@@ -142,6 +146,25 @@ object DigitSegmenter {
       }
     }
     return ink
+  }
+
+  /**
+   * Ink mask of a whole zone (thresholded, ruled lines removed, specks dropped), row-major like the strip.
+   * Used by [LineSplitter] to find the text lines; the per-line work still goes through [segment].
+   */
+  internal fun inkMask(strip: GrayStrip): BooleanArray {
+    val w = strip.width
+    val h = strip.height
+    val ink = binarize(strip)
+    removeLongHorizontalRuns(ink, w, h)
+    // Drop specks so they cannot create fake lines.
+    val minPixels = max(6, h * h / 4000)
+    val keep = BooleanArray(w * h)
+    for (b in findBlobs(ink.copyOf(), w, h)) {
+      if (b.size < minPixels) continue
+      for (i in 0 until b.px.size) keep[b.px.a[i]] = true
+    }
+    return keep
   }
 
   // ------------------------------------------------------------------ 2) ruled lines
