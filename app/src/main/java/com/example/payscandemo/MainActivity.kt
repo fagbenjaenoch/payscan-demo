@@ -63,6 +63,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
@@ -113,11 +114,17 @@ private const val STALE_TEXT_MS = 1_500L
 /** Handwriting frames skip ML Kit and are cheap, so they can be read more often. */
 private const val HANDWRITING_ANALYSIS_INTERVAL_MS = 250L
 
-/** The writing band, as fractions of the preview box. The analyzer and the overlay both use it. */
+/**
+ * The writing zone, as fractions of the preview box. The analyzer and the overlay both use it.
+ * Tall enough for the bank name, the account name and the account number stacked in any order.
+ */
 private const val BAND_LEFT = 0.05f
 private const val BAND_RIGHT = 0.95f
-private const val BAND_TOP = 0.40f
-private const val BAND_BOTTOM = 0.60f
+private const val BAND_TOP = 0.18f
+private const val BAND_BOTTOM = 0.82f
+
+/** Height of the zone picture the handwriting reader works on (width follows the zone's shape). */
+private const val ZONE_STRIP_H = 288
 
 /** Target analysis resolution. Higher than CameraX's 640x480 default so small print is readable. */
 private val ANALYSIS_SIZE = Size(1280, 720)
@@ -332,7 +339,7 @@ class OcrAnalyzer(
     }
   }
 
-  /** Handwriting path: Y plane -> writing band strip -> digits -> number. Always closes [imageProxy]. */
+  /** Handwriting path: Y plane -> writing zone -> lines -> characters -> number + bank. Always closes [imageProxy]. */
   private fun analyzeHandwriting(imageProxy: ImageProxy) {
     try {
       if (modelFailed) return
@@ -356,7 +363,7 @@ class OcrAnalyzer(
       val strip = StripExtractor.extract(
         plane.buffer, plane.rowStride, plane.pixelStride,
         imageProxy.width, imageProxy.height, imageProxy.imageInfo.rotationDegrees,
-        size.width, size.height, roi
+        size.width, size.height, roi, ZONE_STRIP_H
       ) ?: return
 
       val result = reader.read(strip)
@@ -634,7 +641,7 @@ fun CameraWithTorchAndOcrScreen() {
         HandwritingBandOverlay()
         if (detectedNuban == null) {
           Text(
-            text = "Write the number inside the box",
+            text = "Write the bank name and account number inside the box",
             color = Color.White,
             style = MaterialTheme.typography.labelLarge,
             modifier = Modifier
@@ -893,7 +900,7 @@ private fun ViewfinderOverlay() {
   }
 }
 
-/** The strip where handwriting is read: same fractions the analyzer cuts out of the frame. */
+/** The zone where handwriting is read (dashed): same fractions the analyzer cuts out of the frame. */
 @Composable
 private fun HandwritingBandOverlay() {
   Canvas(modifier = Modifier.fillMaxSize()) {
@@ -905,7 +912,10 @@ private fun HandwritingBandOverlay() {
       color = Color.White.copy(alpha = 0.9f),
       topLeft = androidx.compose.ui.geometry.Offset(left, top),
       size = androidx.compose.ui.geometry.Size(right - left, bottom - top),
-      style = Stroke(width = 3.dp.toPx())
+      style = Stroke(
+        width = 3.dp.toPx(),
+        pathEffect = PathEffect.dashPathEffect(floatArrayOf(14.dp.toPx(), 9.dp.toPx()))
+      )
     )
   }
 }
