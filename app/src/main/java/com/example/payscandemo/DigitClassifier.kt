@@ -26,7 +26,7 @@ class LiteRtDigitModel(
     crops.map { crop ->
       inputs[0].writeFloat(crop)            // 32*32 floats, 0..1, ink = 1
       model.run(inputs, outputs)
-      outputs[0].readFloat()                // 11 probabilities: digits 0-9, then "not a digit"
+      outputs[0].readFloat()                // 37 probabilities: digits 0-9, letters A-Z, junk
     }
 
   override fun close() {
