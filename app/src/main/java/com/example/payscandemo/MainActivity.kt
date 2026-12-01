@@ -95,24 +95,14 @@ import java.util.Locale
 import java.util.concurrent.Executor
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
-import kotlin.math.max
 import kotlin.time.Duration.Companion.milliseconds
 
 // ---------------------------------------------------------------------------
 // Tuning constants
 // ---------------------------------------------------------------------------
 
-/** Minimum gap between OCR runs while actively searching for an account number. */
-private const val ACTIVE_ANALYSIS_INTERVAL_MS = 400L
-
-/** Slower polling interval once a HIGH-confidence NUBAN is locked to reduce thermal/battery load. */
-private const val LOCKED_ANALYSIS_INTERVAL_MS = 900L
-
 /** Clear live results if no text has been seen for this long. */
 private const val STALE_TEXT_MS = 1_500L
-
-/** Handwriting frames skip ML Kit and are cheap, so they can be read more often. */
-private const val HANDWRITING_ANALYSIS_INTERVAL_MS = 250L
 
 /**
  * The writing zone, as fractions of the preview box. The analyzer and the overlay both use it.
@@ -253,7 +243,7 @@ class OcrAnalyzer(
 ) : ImageAnalysis.Analyzer {
 
   private val released = AtomicBoolean(false)
-  private var lastRunAt = 0L
+  private val throttle = AnalysisThrottle()
 
   // Handwriting pipeline. Created lazily and used ONLY on the analyzer thread (LiteRT needs that).
   private var digitModel: LiteRtDigitModel? = null
@@ -276,20 +266,15 @@ class OcrAnalyzer(
     val now = SystemClock.elapsedRealtime()
     val mediaImage = imageProxy.image
     val handwriting = isHandwriting()
-    val minInterval = when {
-      handwriting -> HANDWRITING_ANALYSIS_INTERVAL_MS
-      isLocked() -> LOCKED_ANALYSIS_INTERVAL_MS
-      else -> ACTIVE_ANALYSIS_INTERVAL_MS
-    }
+    val minInterval = AnalysisPolicy.minInterval(handwriting, isLocked())
 
     // Throttle, pause and shutdown checks. Always close the proxy or the stream freezes.
     if (released.get() || isPaused() || mediaImage == null ||
-      now - lastRunAt < minInterval
+      !throttle.tryAcquire(now, minInterval)
     ) {
       imageProxy.close()
       return
     }
-    lastRunAt = now
 
     if (handwriting != wasHandwriting) {      // mode just changed: start both pipelines fresh
       wasHandwriting = handwriting
@@ -380,16 +365,10 @@ class OcrAnalyzer(
 
   /** Maps image coordinates to PreviewView coordinates (FILL_CENTER, same aspect ratio on both use cases). */
   private fun mapToView(box: android.graphics.Rect, imageW: Int, imageH: Int, view: IntSize): Rect? {
-    if (view.width == 0 || view.height == 0 || imageW == 0 || imageH == 0) return null
-    val scale = max(view.width / imageW.toFloat(), view.height / imageH.toFloat())
-    val dx = (view.width - imageW * scale) / 2f
-    val dy = (view.height - imageH * scale) / 2f
-    return Rect(
-      left = box.left * scale + dx,
-      top = box.top * scale + dy,
-      right = box.right * scale + dx,
-      bottom = box.bottom * scale + dy
-    )
+    val b = ViewMapping.imageToView(
+      box.left, box.top, box.right, box.bottom, imageW, imageH, view.width, view.height
+    ) ?: return null
+    return Rect(left = b.left, top = b.top, right = b.right, bottom = b.bottom)
   }
 }
 
