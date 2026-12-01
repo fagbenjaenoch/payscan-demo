@@ -12,8 +12,9 @@ class NameMatch(val text: String, val bank: Bank?, val fintech: Fintech?, val di
  *
  * Rules that keep it from guessing wildly:
  *  - spaces are ignored on both sides ("FIRST BANK" == "FIRSTBANK");
- *  - allowed mistakes grow with length: 0 for <=3 letters, 1 for 4..7, 2 for 8..12, 3 beyond;
- *  - the text may also CONTAIN the alias ("ACCESS BANK PLC"): the best window of the alias's length is used;
+ *  - allowed mistakes grow with length: 0 for <=4 letters, 1 for 5..7, 2 for 8..12, 3 beyond;
+ *  - the text may also CONTAIN a longer alias ("ACCESS BANK PLC"): the best window is used. Aliases of 4 letters
+ *    or fewer must be the whole text (so "ZUBAIR" is not UBA and "PAY TO" is not OPay);
  *  - the fewest mistakes wins, then the longer alias; when two different banks still tie nothing is returned.
  */
 object NameMatcher {
@@ -30,9 +31,16 @@ object NameMatcher {
     fun consider(alias: String, bank: Bank?, fin: Fintech?) {
       val a = alias.uppercase().filter { it in 'A'..'Z' }
       if (a.length < 3) return
-      val allowed = allowedMistakes(a.length)
-      val d = bestWindowDistance(a, text)
-      if (d > allowed) return
+      val d: Int
+      if (a.length <= SHORT_ALIAS) {
+        // Short names ("UBA", "GTB", "OPAY", "WEMA") are inside many ordinary words ("ZUBAIR", "PAY TO"), so they
+        // only count when they ARE the whole text, or the text is the name plus the word BANK.
+        if (text != a && text != a + "BANK") return
+        d = 0
+      } else {
+        d = bestWindowDistance(a, text)
+        if (d > allowedMistakes(a.length)) return
+      }
       // Fewer mistakes wins; with equal mistakes the longer alias wins (more letters matched = more evidence).
       val better = d < bestDist || (d == bestDist && a.length > bestLen)
       if (better) { bestDist = d; bestLen = a.length; bestBank = bank; bestFin = fin; tie = false }
@@ -45,8 +53,11 @@ object NameMatcher {
     return NameMatch(rawText, bestBank, bestFin, bestDist)
   }
 
+  /** Aliases up to this many letters must match the whole text (see [match]). */
+  private const val SHORT_ALIAS = 4
+
   private fun allowedMistakes(len: Int) = when {
-    len <= 3 -> 0
+    len <= SHORT_ALIAS -> 0
     len <= 7 -> 1
     len <= 12 -> 2
     else -> 3
