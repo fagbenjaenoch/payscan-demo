@@ -673,6 +673,7 @@ object TestSupport {
       val baselineY = item.baseline
       val topY = baselineY - glyphH + 2
 
+      var charIndex = 0
       for (ch in item.text) {
         if (ch == ' ') {
           curX += (fontSize * 0.4f).toInt() + gap
@@ -698,7 +699,9 @@ object TestSupport {
               }
             }
           }
-          curX += glyphW + gap
+          val varGap = if (gap < 0 && charIndex % 2 == 1) gap + 4 else gap
+          curX += glyphW + varGap
+          charIndex++
         } else {
           curX += glyphW + gap
         }
