@@ -2,6 +2,7 @@ package com.example.payscandemo
 
 import android.Manifest
 import android.app.Activity
+import android.graphics.Bitmap
 import android.content.ClipData
 import android.content.Context
 import android.content.ContextWrapper
@@ -22,6 +23,8 @@ import androidx.annotation.OptIn
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ExperimentalGetImage
+import androidx.camera.core.ImageCapture
+import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageProxy
 import androidx.camera.core.Preview
@@ -30,7 +33,16 @@ import androidx.camera.core.resolutionselector.ResolutionSelector
 import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.border
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -44,14 +56,14 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AccountBalance
-import androidx.compose.material.icons.filled.AcUnit
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.FlashOff
 import androidx.compose.material.icons.filled.FlashOn
 import androidx.compose.material.icons.filled.MoreVert
-import androidx.compose.material.icons.filled.Pause
-import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.PhotoCamera
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material.icons.filled.TextFields
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -118,6 +130,12 @@ private const val ZONE_STRIP_H = 288
 
 /** Target analysis resolution. Higher than CameraX's 640x480 default so small print is readable. */
 private val ANALYSIS_SIZE = Size(1280, 720)
+
+/** Capture mode: the still photo is taken near this size (about 3.7 MP: sharp enough, light enough). */
+private val STILL_SIZE = Size(2560, 1440)
+
+/** The scanning sweep is shown at least this long so a fast result does not flash by. */
+private const val MIN_SCAN_ANIMATION_MS = 700L
 
 class MainActivity : ComponentActivity() {
   override fun onCreate(savedInstanceState: Bundle?) {
@@ -331,14 +349,8 @@ class OcrAnalyzer(
       val size = viewSize()
       if (size.width == 0 || size.height == 0) return
 
-      val reader = handwritingReader ?: try {
-        HandwritingReader(LiteRtDigitModel(appContext).also { digitModel = it })
-          .also { handwritingReader = it }
-      } catch (e: Throwable) {
-        modelFailed = true
-        onHandwritingUnavailable("Handwriting model could not be loaded: ${e.message}")
-        return
-      }
+      val reader = handwritingReader
+        ?: HandwritingReader(ensureModel() ?: return).also { handwritingReader = it }
 
       val plane = imageProxy.planes[0]
       val roi = RoiRect(
@@ -361,6 +373,73 @@ class OcrAnalyzer(
     } finally {
       imageProxy.close()
     }
+  }
+
+  /** The LiteRT model, created on first use. Analyzer thread only. Null (and the user told) if it cannot load. */
+  private fun ensureModel(): LiteRtDigitModel? {
+    digitModel?.let { return it }
+    if (modelFailed) return null
+    return try {
+      LiteRtDigitModel(appContext).also { digitModel = it }
+    } catch (e: Throwable) {
+      modelFailed = true
+      onHandwritingUnavailable("Handwriting model could not be loaded: ${e.message}")
+      null
+    }
+  }
+
+  /**
+   * Capture mode, step 1: take the photo. The result is an upright bitmap that shows exactly what the preview
+   * box showed ([onBitmap] gets null if the capture failed). Runs on the analyzer thread, never the main thread.
+   */
+  fun capture(imageCapture: ImageCapture, onBitmap: (Bitmap?) -> Unit) {
+    imageCapture.takePicture(workerExecutor, object : ImageCapture.OnImageCapturedCallback() {
+      override fun onCaptureSuccess(image: ImageProxy) {
+        val size = viewSize()
+        val bitmap = try { image.toViewBitmap(size.width, size.height) } catch (_: Throwable) { null }
+        onBitmap(bitmap)
+      }
+
+      override fun onError(exception: ImageCaptureException) = onBitmap(null)
+    })
+  }
+
+  /**
+   * Capture mode, step 2: read the photo in the chosen mode. Runs on the analyzer thread (the LiteRT model must
+   * stay on one thread). [onDone] gets null when nothing could be read at all.
+   */
+  fun scanStill(bitmap: Bitmap, handwriting: Boolean, onDone: (OcrScanResult?) -> Unit) {
+    workerExecutor.execute {
+      if (released.get()) { onDone(null); return@execute }
+      try {
+        if (handwriting) onDone(handwritingStill(bitmap)) else printedStill(bitmap, onDone)
+      } catch (_: Throwable) {
+        onDone(null)
+      }
+    }
+  }
+
+  private fun handwritingStill(bitmap: Bitmap): OcrScanResult? {
+    val model = ensureModel() ?: return null
+    val result = StillReader.read(bitmap.toGrayStrip(), StillReader.newReader(model))
+    return OcrScanResult(emptyList(), result.candidate)
+  }
+
+  private fun printedStill(bitmap: Bitmap, onDone: (OcrScanResult?) -> Unit) {
+    recognizer.process(InputImage.fromBitmap(bitmap, 0))
+      .addOnSuccessListener(workerExecutor) { visionText ->
+        val size = viewSize()
+        val nuban = StillPrinted.pick(visionText.text.lines())
+        val blocks = ArrayList<OcrBlock>()
+        for (block in visionText.textBlocks) {
+          val text = block.text.trim()
+          if (text.isEmpty()) continue
+          val box = block.boundingBox?.let { mapToView(it, bitmap.width, bitmap.height, size) }
+          blocks.add(OcrBlock(text, box, nuban != null && NubanExtractor.containsNumber(text, nuban.number)))
+        }
+        onDone(OcrScanResult(blocks, nuban))
+      }
+      .addOnFailureListener(workerExecutor) { onDone(null) }
   }
 
   /** Maps image coordinates to PreviewView coordinates (FILL_CENTER, same aspect ratio on both use cases). */
@@ -401,6 +480,22 @@ private fun buildImageAnalysis(): ImageAnalysis =
     )
     .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
     .build()
+private fun buildImageCapture(): ImageCapture =
+  ImageCapture.Builder()
+    .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
+    .setResolutionSelector(
+      ResolutionSelector.Builder()
+        .setAspectRatioStrategy(aspectStrategy)
+        .setResolutionStrategy(
+          ResolutionStrategy(
+            STILL_SIZE,
+            ResolutionStrategy.FALLBACK_RULE_CLOSEST_LOWER_THEN_HIGHER
+          )
+        )
+        .build()
+    )
+    .build()
+
 // ---------------------------------------------------------------------------
 // Main screen
 // ---------------------------------------------------------------------------
@@ -421,8 +516,14 @@ fun CameraWithTorchAndOcrScreen() {
   var blocks by remember { mutableStateOf<List<OcrBlock>>(emptyList()) }
   var detectedNuban by remember { mutableStateOf<NubanCandidate?>(null) }
   var lastTextAt by remember { mutableLongStateOf(0L) }
-  var isFrozen by remember { mutableStateOf(false) }
-  var frozenFrame by remember { mutableStateOf<ImageBitmap?>(null) }
+  // Capture mode: a still photo is taken, then read in either mode (the mode can be switched afterwards).
+  var captureMode by rememberSaveable { mutableStateOf(false) }
+  var captured by remember { mutableStateOf<Bitmap?>(null) }
+  var scanning by remember { mutableStateOf(false) }
+  var noResult by remember { mutableStateOf(false) }
+  val stillResults = remember { HashMap<Boolean, OcrScanResult?>() }   // handwriting? -> result, so switching back is instant
+  var analyzerRef by remember { mutableStateOf<OcrAnalyzer?>(null) }
+  var imageCaptureRef by remember { mutableStateOf<ImageCapture?>(null) }
   var selectedIndex by remember { mutableStateOf<Int?>(null) }
   var previewSize by remember { mutableStateOf(IntSize.Zero) }
   var handwritingMode by rememberSaveable { mutableStateOf(false) }
@@ -442,7 +543,7 @@ fun CameraWithTorchAndOcrScreen() {
       nubanFilter = nubanFilter,
       workerExecutor = executor,
       appContext = context.applicationContext,
-      isPaused = { isFrozen },
+      isPaused = { captureMode },
       isLocked = { detectedNuban?.confidence == Confidence.HIGH },
       isHandwriting = { handwritingMode },
       viewSize = { previewSize },
@@ -454,7 +555,7 @@ fun CameraWithTorchAndOcrScreen() {
         }
       },
       onResult = { result ->
-        if (!isFrozen) {
+        if (!captureMode) {
           if (result.blocks.isNotEmpty()) {
             blocks = result.blocks
             lastTextAt = SystemClock.elapsedRealtime()
@@ -467,6 +568,9 @@ fun CameraWithTorchAndOcrScreen() {
       }
     )
     val imageAnalysis = buildImageAnalysis().also { it.setAnalyzer(executor, analyzer) }
+    val imageCapture = buildImageCapture()
+    analyzerRef = analyzer
+    imageCaptureRef = imageCapture
 
     val providerFuture = ProcessCameraProvider.getInstance(context)
     var provider: ProcessCameraProvider? = null
@@ -481,12 +585,15 @@ fun CameraWithTorchAndOcrScreen() {
         lifecycleOwner,
         CameraSelector.DEFAULT_BACK_CAMERA,
         buildPreview(previewView),
-        imageAnalysis
+        imageAnalysis,
+        imageCapture
       )
     }, ContextCompat.getMainExecutor(context))
 
     onDispose {
       disposed = true
+      analyzerRef = null
+      imageCaptureRef = null
       analyzer.release()
       imageAnalysis.clearAnalyzer()
       provider?.unbindAll()
@@ -526,7 +633,7 @@ fun CameraWithTorchAndOcrScreen() {
   LaunchedEffect(Unit) {
     while (true) {
       delay(500.milliseconds)
-      if (!isFrozen && (blocks.isNotEmpty() || detectedNuban != null) &&
+      if (!captureMode && (blocks.isNotEmpty() || detectedNuban != null) &&
         SystemClock.elapsedRealtime() - lastTextAt > STALE_TEXT_MS
       ) {
         blocks = emptyList()
@@ -536,26 +643,81 @@ fun CameraWithTorchAndOcrScreen() {
     }
   }
 
-  fun toggleFreeze() {
-    if (isFrozen) {
-      isFrozen = false
-      frozenFrame = null
-      selectedIndex = null
-      blocks = emptyList()
-      detectedNuban = null
-      nubanFilter.reset()
-    } else if (blocks.isNotEmpty() || detectedNuban != null) {
-      frozenFrame = previewView.bitmap?.asImageBitmap()
-      isFrozen = true
+  fun showStill(result: OcrScanResult?) {
+    blocks = result?.blocks ?: emptyList()
+    detectedNuban = result?.nuban
+    noResult = result?.nuban == null
+  }
+
+  /** Reads the captured photo in the chosen mode, keeping the sweep on screen for a minimum time. */
+  fun scanCaptured(bitmap: Bitmap, handwriting: Boolean) {
+    val analyzer = analyzerRef ?: return
+    val started = SystemClock.elapsedRealtime()
+    scanning = true
+    noResult = false
+    selectedIndex = null
+    analyzer.scanStill(bitmap, handwriting) { result ->
+      val wait = (MIN_SCAN_ANIMATION_MS - (SystemClock.elapsedRealtime() - started)).coerceAtLeast(0L)
+      scope.launch {
+        delay(wait.milliseconds)
+        if (captured === bitmap) {            // the user may have retaken or left capture mode meanwhile
+          stillResults[handwriting] = result
+          showStill(result)
+          scanning = false
+        }
+      }
     }
+  }
+
+  fun clearStill() {
+    captured = null
+    scanning = false
+    noResult = false
+    selectedIndex = null
+    blocks = emptyList()
+    detectedNuban = null
+    stillResults.clear()
+  }
+
+  fun takePhoto() {
+    val analyzer = analyzerRef ?: return
+    val ic = imageCaptureRef ?: return
+    if (scanning || captured != null) return
+    scanning = true
+    noResult = false
+    analyzer.capture(ic) { bitmap ->
+      if (bitmap == null) {
+        ContextCompat.getMainExecutor(context).execute {
+          scanning = false
+          Toast.makeText(context, "Could not take the photo. Try again.", Toast.LENGTH_SHORT).show()
+        }
+      } else {
+        captured = bitmap
+        scanCaptured(bitmap, handwritingMode)
+      }
+    }
+  }
+
+  fun selectCaptureMode(on: Boolean) {
+    if (on == captureMode) return
+    captureMode = on
+    clearStill()
+    nubanFilter.reset()
   }
 
   fun toggleHandwriting() {
     handwritingMode = !handwritingMode
     selectedIndex = null
-    blocks = emptyList()
-    detectedNuban = null
     nubanFilter.reset()
+    val still = captured
+    if (captureMode && still != null) {
+      // Same photo, other reader: use the earlier result if there is one, otherwise scan again.
+      if (stillResults.containsKey(handwritingMode)) showStill(stillResults[handwritingMode])
+      else { blocks = emptyList(); detectedNuban = null; scanCaptured(still, handwritingMode) }
+    } else {
+      blocks = emptyList()
+      detectedNuban = null
+    }
   }
 
   fun copyText(label: String, text: String) {
@@ -578,10 +740,10 @@ fun CameraWithTorchAndOcrScreen() {
       .fillMaxSize()
       .background(Color.Black)
       .then(
-        if (!isFrozen) {
+        if (captured == null) {
           Modifier.pointerInput(camera, minZoomRatio, maxZoomRatio) {
             detectTransformGestures { _, _, zoomChange, _ ->
-              if (!isFrozen) {
+              if (captured == null) {
                 zoomRatio = (zoomRatio * zoomChange).coerceIn(minZoomRatio, maxZoomRatio)
               }
             }
@@ -605,8 +767,9 @@ fun CameraWithTorchAndOcrScreen() {
         factory = { previewView }
       )
 
-      // Frozen snapshot covers the camera feed
-      frozenFrame?.let { frame ->
+      // The captured photo covers the camera feed (it was cut to the same shape as this box).
+      val stillImage = remember(captured) { captured?.asImageBitmap() }
+      stillImage?.let { frame ->
         Image(
           bitmap = frame,
           contentDescription = null,
@@ -616,7 +779,19 @@ fun CameraWithTorchAndOcrScreen() {
       }
 
       // Viewfinder Scanner Guide Overlay
-      if (handwritingMode) {
+      if (captureMode) {
+        if (captured == null && !scanning) {
+          ViewfinderOverlay()
+          Text(
+            text = "Frame the account details, then tap the shutter",
+            color = Color.White,
+            style = MaterialTheme.typography.labelLarge,
+            modifier = Modifier
+              .align(Alignment.BottomCenter)
+              .padding(bottom = 12.dp)
+          )
+        }
+      } else if (handwritingMode) {
         HandwritingBandOverlay()
         if (detectedNuban == null) {
           Text(
@@ -632,12 +807,26 @@ fun CameraWithTorchAndOcrScreen() {
         ViewfinderOverlay()
       }
 
+      if (scanning && captured != null) ScanningSweep()
+      if (noResult && !scanning) {
+        Text(
+          text = if (handwritingMode) "No account number found. Try printed mode or retake."
+                 else "No account number found. Try handwriting mode or retake.",
+          color = Color.White,
+          style = MaterialTheme.typography.labelLarge,
+          modifier = Modifier
+            .align(Alignment.BottomCenter)
+            .background(Color.Black.copy(alpha = 0.6f), RoundedCornerShape(12.dp))
+            .padding(horizontal = 12.dp, vertical = 6.dp)
+        )
+      }
+
       // Single-pass Canvas for bounding boxes inside the 4:3 viewport
       Canvas(
         modifier = Modifier
           .fillMaxSize()
           .then(
-            if (isFrozen) {
+            if (captured != null && !scanning) {
               Modifier.pointerInput(blocks) {
                 detectTapGestures { tapOffset ->
                   val hit = blocks.indexOfLast { it.box?.contains(tapOffset) == true }
@@ -677,7 +866,7 @@ fun CameraWithTorchAndOcrScreen() {
       }
     }
 
-    // Top Floating Bar (Flash, Pause/Freeze, Zoom, Copy)
+    // Top Floating Bar (Flash, Live/Capture, Printed/Handwriting, Zoom, Copy)
     Box(
       modifier = Modifier
         .align(Alignment.TopCenter)
@@ -687,13 +876,14 @@ fun CameraWithTorchAndOcrScreen() {
       TopFloatingBar(
         isTorchOn = isTorchOn,
         hasFlash = hasFlash,
-        isFrozen = isFrozen,
+        captureMode = captureMode,
+        locked = scanning,
         isHandwriting = handwritingMode,
         zoomRatio = zoomRatio,
         maxZoomRatio = maxZoomRatio,
         onToggleHandwriting = { toggleHandwriting() },
         onToggleFlash = { isTorchOn = !isTorchOn },
-        onToggleFreeze = { toggleFreeze() },
+        onSelectCapture = { selectCaptureMode(it) },
         onToggleZoom = {
           zoomRatio = if (zoomRatio < 1.8f) {
             2f.coerceAtMost(maxZoomRatio)
@@ -706,6 +896,22 @@ fun CameraWithTorchAndOcrScreen() {
       )
     }
 
+    // Capture mode: shutter at the bottom (retake once a photo exists)
+    if (captureMode) {
+      Box(
+        modifier = Modifier
+          .align(Alignment.BottomCenter)
+          .navigationBarsPadding()
+          .padding(bottom = 20.dp)
+      ) {
+        ShutterButton(
+          hasPhoto = captured != null,
+          busy = scanning,
+          onClick = { if (captured != null) clearStill() else takePhoto() }
+        )
+      }
+    }
+
     // Bottom overlay: Bank details card displayed ONLY when an account number has been identified
     detectedNuban?.let { candidate ->
       Box(
@@ -713,7 +919,7 @@ fun CameraWithTorchAndOcrScreen() {
           .align(Alignment.BottomCenter)
           .fillMaxWidth()
           .navigationBarsPadding()
-          .padding(20.dp)
+          .padding(start = 20.dp, end = 20.dp, top = 20.dp, bottom = if (captureMode) 112.dp else 20.dp)
       ) {
         NubanResultCard(
           candidate = candidate,
@@ -731,13 +937,14 @@ fun CameraWithTorchAndOcrScreen() {
 private fun TopFloatingBar(
   isTorchOn: Boolean,
   hasFlash: Boolean,
-  isFrozen: Boolean,
+  captureMode: Boolean,
+  locked: Boolean,
   isHandwriting: Boolean,
   zoomRatio: Float,
   maxZoomRatio: Float,
   onToggleHandwriting: () -> Unit,
   onToggleFlash: () -> Unit,
-  onToggleFreeze: () -> Unit,
+  onSelectCapture: (Boolean) -> Unit,
   onToggleZoom: () -> Unit,
   onCopyAll: () -> Unit,
   hasText: Boolean
@@ -764,36 +971,18 @@ private fun TopFloatingBar(
         }
       }
 
-      // 2. Freeze / Unfreeze White Pill Button (Pause icon + Snowflake icon side-by-side)
-      Surface(
-        onClick = onToggleFreeze,
-        shape = RoundedCornerShape(50.dp),
-        color = Color.White
-      ) {
-        Row(
-          modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp),
-          horizontalArrangement = Arrangement.spacedBy(6.dp),
-          verticalAlignment = Alignment.CenterVertically
-        ) {
-          Icon(
-            imageVector = if (isFrozen) Icons.Filled.PlayArrow else Icons.Filled.Pause,
-            contentDescription = "Pause",
-            tint = Color.Black,
-            modifier = Modifier.size(20.dp)
-          )
-          Icon(
-            imageVector = Icons.Filled.AcUnit,
-            contentDescription = "Freeze Snowflake",
-            tint = if (isFrozen) Color(0xFF007AFF) else Color.Black,
-            modifier = Modifier.size(20.dp)
-          )
+      // 2. Live / Capture mode (two icons, the active one is highlighted)
+      Surface(shape = RoundedCornerShape(50.dp), color = Color(0xFF333338)) {
+        Row(modifier = Modifier.padding(3.dp)) {
+          ModeIcon(Icons.Filled.Videocam, "Live mode", selected = !captureMode, enabled = !locked) { onSelectCapture(false) }
+          ModeIcon(Icons.Filled.PhotoCamera, "Capture mode", selected = captureMode, enabled = !locked) { onSelectCapture(true) }
         }
       }
 
       // 2b. Printed / handwriting mode (Icons)
       Surface(
         onClick = onToggleHandwriting,
-        enabled = !isFrozen,
+        enabled = !locked,
         shape = RoundedCornerShape(50.dp),
         color = if (isHandwriting) Color(0xFF007AFF) else Color(0xFF333338)
       ) {
@@ -814,7 +1003,7 @@ private fun TopFloatingBar(
       if (maxZoomRatio > 1f) {
         Surface(
           onClick = onToggleZoom,
-          enabled = !isFrozen,
+          enabled = !captureMode,
           shape = RoundedCornerShape(50.dp),
           color = Color(0xFF333338)
         ) {
@@ -843,6 +1032,74 @@ private fun TopFloatingBar(
         )
       }
     }
+  }
+}
+
+@Composable
+private fun ModeIcon(icon: androidx.compose.ui.graphics.vector.ImageVector, label: String, selected: Boolean, enabled: Boolean, onClick: () -> Unit) {
+  Surface(
+    onClick = onClick,
+    enabled = enabled,
+    shape = RoundedCornerShape(50.dp),
+    color = if (selected) Color.White else Color.Transparent
+  ) {
+    Icon(
+      imageVector = icon,
+      contentDescription = label,
+      tint = if (selected) Color.Black else Color.White,
+      modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp).size(20.dp)
+    )
+  }
+}
+
+/** Camera-style shutter; shows a retake arrow once a photo has been taken. */
+@Composable
+private fun ShutterButton(hasPhoto: Boolean, busy: Boolean, onClick: () -> Unit) {
+  Surface(
+    onClick = onClick,
+    enabled = !busy,
+    shape = CircleShape,
+    color = Color.Transparent,
+    border = BorderStroke(4.dp, Color.White),
+    modifier = Modifier.size(72.dp)
+  ) {
+    Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(6.dp)) {
+      Surface(
+        shape = CircleShape,
+        color = if (busy) Color(0xFF9E9E9E) else Color.White,
+        modifier = Modifier.fillMaxSize()
+      ) {
+        if (hasPhoto) {
+          Box(contentAlignment = Alignment.Center) {
+            Icon(Icons.Filled.Refresh, contentDescription = "Retake", tint = Color.Black, modifier = Modifier.size(28.dp))
+          }
+        }
+      }
+    }
+  }
+}
+
+/** Subtle scanning sweep: a soft horizontal band moving up and down the photo while it is being read. */
+@Composable
+private fun ScanningSweep() {
+  val progress by rememberInfiniteTransition(label = "sweep").animateFloat(
+    initialValue = 0f,
+    targetValue = 1f,
+    animationSpec = infiniteRepeatable(tween(1100, easing = LinearEasing), RepeatMode.Reverse),
+    label = "sweepY"
+  )
+  Canvas(modifier = Modifier.fillMaxSize()) {
+    drawRect(Color.Black.copy(alpha = 0.18f))
+    val bandH = size.height * 0.16f
+    val y = (size.height - bandH) * progress
+    drawRect(
+      brush = Brush.verticalGradient(
+        listOf(Color.Transparent, Color(0xFF00E5FF).copy(alpha = 0.55f), Color.Transparent),
+        startY = y, endY = y + bandH
+      ),
+      topLeft = androidx.compose.ui.geometry.Offset(0f, y),
+      size = androidx.compose.ui.geometry.Size(size.width, bandH)
+    )
   }
 }
 
