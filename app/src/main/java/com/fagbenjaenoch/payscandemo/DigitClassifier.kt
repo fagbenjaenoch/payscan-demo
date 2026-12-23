@@ -1,4 +1,4 @@
-package com.example.payscandemo
+package com.fagbenjaenoch.payscandemo
 
 import android.content.Context
 import com.google.ai.edge.litert.Accelerator

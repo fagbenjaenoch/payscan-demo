@@ -1,4 +1,4 @@
-package com.example.payscandemo
+package com.fagbenjaenoch.payscandemo
 
 import kotlin.math.max
 
@@ -65,14 +65,24 @@ class HandwritingReader(
 
   private class Line(val chars: List<Ch>)
 
+  /** Live path: one picture of the whole zone; the lines are found here. */
   @Synchronized
   fun read(strip: GrayStrip, ctx: HandwritingContext = HandwritingContext()): HandwritingResult {
     val t0 = System.nanoTime()
     val bands = LineSplitter.bands(strip)
-    if (bands.isEmpty()) { history.clear(); return HandwritingResult(ReadStatus.NO_TEXT, null, note = "no lines") }
+    return readLines(bands.map { LineSplitter.cut(strip, it) }, ctx, t0)
+  }
+
+  /**
+   * Core: one picture per text line, top to bottom. The still-photo path ([StillReader]) calls this directly
+   * with lines cut from the full-resolution photo.
+   */
+  @Synchronized
+  fun readLines(strips: List<GrayStrip>, ctx: HandwritingContext = HandwritingContext(), startedAt: Long = System.nanoTime()): HandwritingResult {
+    val t0 = startedAt
+    if (strips.isEmpty()) { history.clear(); return HandwritingResult(ReadStatus.NO_TEXT, null, note = "no lines") }
 
     // 1. Characters of every line, classified in one batch.
-    val strips = bands.map { LineSplitter.cut(strip, it) }
     val segs = strips.map { DigitSegmenter.segment(it, null) }
     val lines = classifyLines(segs.map { s -> s.crops to s.boxes.map { it.left } })
 
@@ -91,11 +101,11 @@ class HandwritingReader(
     }
     val t1 = System.nanoTime()
 
-    // 3. The number: the longest run of 10..11 digits over all lines.
-    var best: List<Ch>? = null
+    // 3. The number windows: 10..11 digit-like characters in a line. A line can hold at most one.
+    val windows = ArrayList<List<Ch>>()
     for (line in finalLines) {
       val w = numberWindow(line) ?: continue
-      if (best == null || digitConfidence(w) > digitConfidence(best)) best = w
+      windows += w
       for (c in line.chars) c.isDigit = c in w     // the rest of this line is text (a bank name written before it)
     }
 
@@ -117,7 +127,13 @@ class HandwritingReader(
 
     val note = "lines ${finalLines.size} chars ${finalLines.sumOf { it.chars.size }} text=${texts.joinToString("|")} " +
       "read ${((t1 - t0) / 1_000_000)}ms"
-    if (best == null) { history.clear(); return HandwritingResult(ReadStatus.NO_NUMBER, null, voted, note) }
+    if (windows.isEmpty()) { history.clear(); return HandwritingResult(ReadStatus.NO_NUMBER, null, voted, note) }
+
+    // With several number-like lines (a page with dates, amounts, phone numbers) the one that passes the bank
+    // checksum wins, then the more confident reading. With one line there is nothing to decide.
+    val context = HandwritingContext(bank = ctx.bank ?: voted?.bank, fintech = ctx.fintech ?: voted?.fintech)
+    val best = if (windows.size == 1) windows[0]
+    else windows.maxWithOrNull(compareBy<List<Ch>>({ rankScore(it, context) }, { digitConfidence(it) }))!!
 
     // 5. Average over frames while the number keeps the same length, decode on the digit slice.
     val probs = best.map { it.probs }
@@ -127,16 +143,29 @@ class HandwritingReader(
     val avg = List(probs.size) { i -> FloatArray(CharClasses.COUNT) { c -> history.map { it[i][c] }.average().toFloat() } }
     if (avg.any { it[CharClasses.JUNK] > 0.5f }) return HandwritingResult(ReadStatus.NOT_DIGITS, null, voted, note)
 
-    var digits = avg.map { p ->
+    val digits = toDigits(avg) ?: return HandwritingResult(ReadStatus.BAD_PREFIX, null, voted, note)
+    return HandwritingResult(ReadStatus.OK, HandwritingInterpreter.interpret(digits, context), voted, note)
+  }
+
+  /** Renormalises over the 10 digit classes; an 11-character number must start with a written 0, which is dropped. */
+  private fun toDigits(probs: List<FloatArray>): List<FloatArray>? {
+    val digits = probs.map { p ->
       val s = max(1e-6f, p.take(10).sum())
       FloatArray(10) { p[it] / s }
     }
-    if (digits.size == 11) {            // leading 0 written: drop it, keep the 10-digit national form
-      if (digits[0].indices.maxByOrNull { digits[0][it] } != 0) return HandwritingResult(ReadStatus.BAD_PREFIX, null, voted, note)
-      digits = digits.drop(1)
+    if (digits.size != 11) return digits
+    if (digits[0].indices.maxByOrNull { digits[0][it] } != 0) return null
+    return digits.drop(1)
+  }
+
+  /** How good a number line looks for ranking: HIGH 3, MEDIUM 2, LOW 1, unreadable 0. */
+  private fun rankScore(window: List<Ch>, ctx: HandwritingContext): Int {
+    val digits = toDigits(window.map { it.probs }) ?: return 0
+    return when (HandwritingInterpreter.interpret(digits, ctx).confidence) {
+      Confidence.HIGH -> 3
+      Confidence.MEDIUM -> 2
+      Confidence.LOW -> 1
     }
-    val context = HandwritingContext(bank = ctx.bank ?: voted?.bank, fintech = ctx.fintech ?: voted?.fintech)
-    return HandwritingResult(ReadStatus.OK, HandwritingInterpreter.interpret(digits, context), voted, note)
   }
 
   /** Runs every crop of every line through the model in ONE call and labels each character digit or letter. */

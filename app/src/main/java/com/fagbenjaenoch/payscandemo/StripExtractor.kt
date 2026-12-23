@@ -1,4 +1,4 @@
-package com.example.payscandemo
+package com.fagbenjaenoch.payscandemo
 
 import java.nio.ByteBuffer
 import kotlin.math.max

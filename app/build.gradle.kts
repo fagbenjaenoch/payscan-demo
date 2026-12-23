@@ -4,13 +4,13 @@ plugins {
 }
 
 android {
-  namespace = "com.example.payscandemo"
+  namespace = "com.fagbenjaenoch.payscandemo"
   compileSdk {
     version = release(37)
   }
 
   defaultConfig {
-    applicationId = "com.example.payscandemo"
+    applicationId = "com.fagbenjaenoch.payscandemo"
     minSdk = 24
     targetSdk = 37
     versionCode = 1
@@ -36,6 +36,8 @@ android {
   }
 
   androidResources { noCompress += "tflite" }
+
+  testOptions { unitTests.isReturnDefaultValues = true }
 }
 
 dependencies {
@@ -61,4 +63,6 @@ dependencies {
   implementation(libs.androidx.camera.view)
   implementation(libs.google.mlkit.text)
   implementation("com.google.ai.edge.litert:litert:2.3.0")
+  androidTestImplementation("androidx.test.ext:junit:1.2.1")
+  androidTestImplementation("androidx.test:runner:1.6.2")
 }
