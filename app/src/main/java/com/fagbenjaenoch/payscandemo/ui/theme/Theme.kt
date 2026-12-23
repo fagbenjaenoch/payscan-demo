@@ -1,4 +1,4 @@
-package com.example.payscandemo.ui.theme
+package com.fagbenjaenoch.payscandemo.ui.theme
 
 import android.app.Activity
 import android.os.Build

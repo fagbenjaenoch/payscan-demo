@@ -1,4 +1,4 @@
-package com.example.payscandemo
+package com.fagbenjaenoch.payscandemo
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull

@@ -1,4 +1,4 @@
-package com.example.payscandemo
+package com.fagbenjaenoch.payscandemo
 
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.unit.IntSize

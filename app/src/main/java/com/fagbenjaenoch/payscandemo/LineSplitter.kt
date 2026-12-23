@@ -1,4 +1,4 @@
-package com.example.payscandemo
+package com.fagbenjaenoch.payscandemo
 
 import kotlin.math.max
 import kotlin.math.min

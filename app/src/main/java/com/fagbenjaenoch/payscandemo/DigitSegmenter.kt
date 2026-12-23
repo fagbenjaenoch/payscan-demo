@@ -1,4 +1,4 @@
-package com.example.payscandemo
+package com.fagbenjaenoch.payscandemo
 
 import kotlin.math.abs
 import kotlin.math.ceil

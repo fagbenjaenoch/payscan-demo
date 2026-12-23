@@ -1,4 +1,4 @@
-package com.example.payscandemo
+package com.fagbenjaenoch.payscandemo
 
 /*
  * Fully offline account-number filter for ML Kit OCR output. No Android or ML Kit
