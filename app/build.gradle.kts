@@ -4,13 +4,13 @@ plugins {
 }
 
 android {
-  namespace = "com.example.payscandemo"
+  namespace = "com.fagbenjaenoch.payscandemo"
   compileSdk {
     version = release(37)
   }
 
   defaultConfig {
-    applicationId = "com.example.payscandemo"
+    applicationId = "com.fagbenjaenoch.payscandemo"
     minSdk = 24
     targetSdk = 37
     versionCode = 1
