@@ -1,6 +1,7 @@
 package com.example.payscandemo
 
 import kotlin.math.max
+import kotlin.math.roundToInt
 
 /*
  * Small pure pieces that used to live inside OcrAnalyzer / MainActivity, moved out so they can be
@@ -26,6 +27,26 @@ object ViewMapping {
     val dy = (viewH - imageH * scale) / 2f
     return ViewBox(left * scale + dx, top * scale + dy, right * scale + dx, bottom * scale + dy)
   }
+
+  /**
+   * The part of an UPRIGHT image that a FILL_CENTER view actually shows (the rest is cropped off).
+   * A still photo is cut to this rectangle so that "what the user saw" and "what is scanned" are the same pixels.
+   */
+  fun visibleImageRect(imageW: Int, imageH: Int, viewW: Int, viewH: Int): ImageRect? {
+    if (viewW <= 0 || viewH <= 0 || imageW <= 0 || imageH <= 0) return null
+    val scale = max(viewW / imageW.toFloat(), viewH / imageH.toFloat())
+    val w = (viewW / scale).coerceAtMost(imageW.toFloat())
+    val h = (viewH / scale).coerceAtMost(imageH.toFloat())
+    val l = ((imageW - w) / 2f).toInt().coerceIn(0, imageW - 1)
+    val tp = ((imageH - h) / 2f).toInt().coerceIn(0, imageH - 1)
+    return ImageRect(l, tp, (l + w).roundToInt().coerceIn(l + 1, imageW), (tp + h).roundToInt().coerceIn(tp + 1, imageH))
+  }
+}
+
+/** A rectangle in image pixels; [right] and [bottom] are exclusive. */
+class ImageRect(val left: Int, val top: Int, val right: Int, val bottom: Int) {
+  val width get() = right - left
+  val height get() = bottom - top
 }
 
 /** How often frames are analysed in each mode. */
@@ -58,4 +79,14 @@ class AnalysisThrottle {
   }
 
   fun reset() { lastRunAt = 0L }
+}
+
+object Luma {
+  /** Brightness 0..255 of an ARGB pixel (BT.601 weights in integer maths, no floats per pixel). */
+  fun of(argb: Int): Int {
+    val r = (argb shr 16) and 0xFF
+    val g = (argb shr 8) and 0xFF
+    val b = argb and 0xFF
+    return (r * 77 + g * 151 + b * 28) shr 8
+  }
 }
