@@ -9,7 +9,7 @@ lifecycleRuntimeKtx = "2.6.1"
 activityCompose = "1.8.0"
 kotlin = "2.4.21"
 composeBom = "2026.02.01"
-mlkitText = "19.0.1"
+mlkitText = "16.0.1"
 
 [libraries]
 androidx-core-ktx = { group = "androidx.core", name = "core-ktx", version.ref = "coreKtx" }
@@ -31,7 +31,7 @@ androidx-camera-core = {group = "androidx.camera", name = "camera-core", version
 androidx-camera-camera2 = {group = "androidx.camera", name = "camera-camera2", version.ref = "cameraxVersion"}
 androidx-camera-lifecycle = {group = "androidx.camera", name = "camera-lifecycle", version.ref = "cameraxVersion"}
 androidx-camera-view = {group = "androidx.camera", name = "camera-view", version.ref = "cameraxVersion"}
-google-mlkit-text = { group = "com.google.android.gms", name = "play-services-mlkit-text-recognition", version.ref = "mlkitText" }
+google-mlkit-text = { group = "com.google.mlkit", name = "text-recognition", version.ref = "mlkitText" }
 
 [plugins]
 android-application = { id = "com.android.application", version.ref = "agp" }
