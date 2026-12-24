@@ -3,6 +3,10 @@ plugins {
   alias(libs.plugins.kotlin.compose)
 }
 
+base {
+  archivesName.set("payscan_demo")
+}
+
 val abis = (project.findProperty("abis") as String?)
   ?.split(",")?.map { it.trim() }
   ?: listOf("arm64-v8a", "armeabi-v7a")
