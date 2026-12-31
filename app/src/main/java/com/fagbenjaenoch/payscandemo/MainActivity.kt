@@ -40,7 +40,6 @@ import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.border
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.foundation.Canvas
@@ -50,21 +49,16 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.unit.sp
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AccountBalance
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
-import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.FlashOff
 import androidx.compose.material.icons.filled.FlashOn
 import androidx.compose.material.icons.filled.MoreVert
-import androidx.compose.material.icons.filled.PhotoCamera
 import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.Videocam
-import androidx.compose.material.icons.filled.TextFields
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.mutableFloatStateOf
@@ -74,12 +68,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.ClipEntry
 import androidx.compose.ui.platform.LocalClipboard
@@ -107,6 +101,7 @@ import java.util.Locale
 import java.util.concurrent.Executor
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.roundToInt
 import kotlin.time.Duration.Companion.milliseconds
 
 // ---------------------------------------------------------------------------
@@ -482,6 +477,7 @@ private fun buildImageAnalysis(): ImageAnalysis =
     )
     .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
     .build()
+
 private fun buildImageCapture(): ImageCapture =
   ImageCapture.Builder()
     .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
@@ -518,12 +514,12 @@ fun CameraWithTorchAndOcrScreen() {
   var blocks by remember { mutableStateOf<List<OcrBlock>>(emptyList()) }
   var detectedNuban by remember { mutableStateOf<NubanCandidate?>(null) }
   var lastTextAt by remember { mutableLongStateOf(0L) }
-  // Capture mode: a still photo is taken, then read in either mode (the mode can be switched afterwards).
-  var captureMode by rememberSaveable { mutableStateOf(false) }
+
+  // Merged Live + Capture state: live scans continuously until the shutter freezes a frame.
   var captured by remember { mutableStateOf<Bitmap?>(null) }
   var scanning by remember { mutableStateOf(false) }
   var noResult by remember { mutableStateOf(false) }
-  val stillResults = remember { HashMap<Boolean, OcrScanResult?>() }   // handwriting? -> result, so switching back is instant
+  val stillResults = remember { HashMap<Boolean, OcrScanResult?>() } // handwriting? -> cached still result
   var analyzerRef by remember { mutableStateOf<OcrAnalyzer?>(null) }
   var imageCaptureRef by remember { mutableStateOf<ImageCapture?>(null) }
   var selectedIndex by remember { mutableStateOf<Int?>(null) }
@@ -545,7 +541,7 @@ fun CameraWithTorchAndOcrScreen() {
       nubanFilter = nubanFilter,
       workerExecutor = executor,
       appContext = context.applicationContext,
-      isPaused = { captureMode },
+      isPaused = { captured != null || scanning },
       isLocked = { detectedNuban?.confidence == Confidence.HIGH },
       isHandwriting = { handwritingMode },
       viewSize = { previewSize },
@@ -557,7 +553,7 @@ fun CameraWithTorchAndOcrScreen() {
         }
       },
       onResult = { result ->
-        if (!captureMode) {
+        if (captured == null && !scanning) {
           if (result.blocks.isNotEmpty()) {
             blocks = result.blocks
             lastTextAt = SystemClock.elapsedRealtime()
@@ -599,7 +595,7 @@ fun CameraWithTorchAndOcrScreen() {
       analyzer.release()
       imageAnalysis.clearAnalyzer()
       provider?.unbindAll()
-      executor.execute { analyzer.closeModel() }   // queued behind any running frame
+      executor.execute { analyzer.closeModel() }
       executor.shutdown()
       recognizer.close()
       camera = null
@@ -626,21 +622,22 @@ fun CameraWithTorchAndOcrScreen() {
       ?.cameraControl?.enableTorch(isTorchOn)
   }
 
-  // Re-apply zoom ratio on camera rebind or zoomRatio change
+  // Re-apply zoom ratio on camera rebind or zoomRatio change.
   LaunchedEffect(camera, zoomRatio, minZoomRatio, maxZoomRatio) {
     camera?.cameraControl?.setZoomRatio(zoomRatio.coerceIn(minZoomRatio, maxZoomRatio))
   }
 
-  // Clear stale text and NUBAN votes after the camera points away.
+  // Clear stale live text and NUBAN votes after the camera points away.
   LaunchedEffect(Unit) {
     while (true) {
       delay(500.milliseconds)
-      if (!captureMode && (blocks.isNotEmpty() || detectedNuban != null) &&
+      if (captured == null && !scanning && (blocks.isNotEmpty() || detectedNuban != null) &&
         SystemClock.elapsedRealtime() - lastTextAt > STALE_TEXT_MS
       ) {
         blocks = emptyList()
         detectedNuban = null
         nubanFilter.reset()
+        analyzerRef?.resetHandwriting()
       }
     }
   }
@@ -651,7 +648,7 @@ fun CameraWithTorchAndOcrScreen() {
     noResult = result?.nuban == null
   }
 
-  /** Reads the captured photo in the chosen mode, keeping the sweep on screen for a minimum time. */
+  /** Reads the frozen photo in the active mode, keeping the sweep visible for a minimum time. */
   fun scanCaptured(bitmap: Bitmap, handwriting: Boolean) {
     val analyzer = analyzerRef ?: return
     val started = SystemClock.elapsedRealtime()
@@ -662,7 +659,7 @@ fun CameraWithTorchAndOcrScreen() {
       val wait = (MIN_SCAN_ANIMATION_MS - (SystemClock.elapsedRealtime() - started)).coerceAtLeast(0L)
       scope.launch {
         delay(wait.milliseconds)
-        if (captured === bitmap) {            // the user may have retaken or left capture mode meanwhile
+        if (captured === bitmap) {
           stillResults[handwriting] = result
           showStill(result)
           scanning = false
@@ -678,47 +675,71 @@ fun CameraWithTorchAndOcrScreen() {
     selectedIndex = null
     blocks = emptyList()
     detectedNuban = null
+    lastTextAt = 0L
     stillResults.clear()
+    nubanFilter.reset()
+    analyzerRef?.resetHandwriting()
+  }
+
+  fun dismissResult() {
+    if (captured != null) {
+      clearStill()
+    } else {
+      selectedIndex = null
+      blocks = emptyList()
+      detectedNuban = null
+      lastTextAt = 0L
+      nubanFilter.reset()
+      analyzerRef?.resetHandwriting()
+    }
   }
 
   fun takePhoto() {
     val analyzer = analyzerRef ?: return
     val ic = imageCaptureRef ?: return
     if (scanning || captured != null) return
+    // Clear any in-flight live state immediately so stale live boxes never linger over the still.
     scanning = true
     noResult = false
+    selectedIndex = null
+    blocks = emptyList()
+    detectedNuban = null
+    nubanFilter.reset()
+    analyzer.resetHandwriting()
     analyzer.capture(ic) { bitmap ->
-      if (bitmap == null) {
-        ContextCompat.getMainExecutor(context).execute {
+      ContextCompat.getMainExecutor(context).execute {
+        if (bitmap == null) {
           scanning = false
           Toast.makeText(context, "Could not take the photo. Try again.", Toast.LENGTH_SHORT).show()
+        } else {
+          captured = bitmap
+          scanCaptured(bitmap, handwritingMode)
         }
-      } else {
-        captured = bitmap
-        scanCaptured(bitmap, handwritingMode)
       }
     }
   }
 
-  fun selectCaptureMode(on: Boolean) {
-    if (on == captureMode) return
-    captureMode = on
-    clearStill()
-    nubanFilter.reset()
-  }
-
-  fun toggleHandwriting() {
-    handwritingMode = !handwritingMode
+  fun switchHandwritingMode(toHandwriting: Boolean) {
+    if (toHandwriting == handwritingMode || scanning) return
+    handwritingMode = toHandwriting
     selectedIndex = null
     nubanFilter.reset()
+    analyzerRef?.resetHandwriting()
     val still = captured
-    if (captureMode && still != null) {
-      // Same photo, other reader: use the earlier result if there is one, otherwise scan again.
-      if (stillResults.containsKey(handwritingMode)) showStill(stillResults[handwritingMode])
-      else { blocks = emptyList(); detectedNuban = null; scanCaptured(still, handwritingMode) }
+    if (still != null) {
+      // Re-use cached scan on the same frozen photo, or re-scan it in the newly selected mode.
+      if (stillResults.containsKey(handwritingMode)) {
+        showStill(stillResults[handwritingMode])
+      } else {
+        blocks = emptyList()
+        detectedNuban = null
+        noResult = false
+        scanCaptured(still, handwritingMode)
+      }
     } else {
       blocks = emptyList()
       detectedNuban = null
+      lastTextAt = 0L
     }
   }
 
@@ -731,10 +752,9 @@ fun CameraWithTorchAndOcrScreen() {
     }
   }
 
+  val isFrozen = captured != null
   val selectedBlock = selectedIndex?.let { blocks.getOrNull(it) }
-  val displayText = remember(selectedBlock, blocks) {
-    selectedBlock?.text ?: blocks.joinToString("\n") { it.text }
-  }
+  val allText = remember(blocks) { blocks.joinToString("\n") { it.text } }
   val hasFlash = camera?.cameraInfo?.hasFlashUnit() == true
 
   Box(
@@ -742,10 +762,10 @@ fun CameraWithTorchAndOcrScreen() {
       .fillMaxSize()
       .background(Color.Black)
       .then(
-        if (captured == null) {
+        if (!isFrozen && !scanning) {
           Modifier.pointerInput(camera, minZoomRatio, maxZoomRatio) {
             detectTransformGestures { _, _, zoomChange, _ ->
-              if (captured == null) {
+              if (captured == null && !scanning) {
                 zoomRatio = (zoomRatio * zoomChange).coerceIn(minZoomRatio, maxZoomRatio)
               }
             }
@@ -755,151 +775,221 @@ fun CameraWithTorchAndOcrScreen() {
         }
       )
   ) {
-    // Centered 4:3 Camera Feed Container (Restricted to middle portion of screen)
-    Box(
+    // Centered group: Printed | Handwriting pill locked just above a dead-center 4:3 preview.
+    // The matching bottom Spacer keeps the preview centered so it never drifts down toward the card.
+    Column(
       modifier = Modifier
         .align(Alignment.Center)
-        .aspectRatio(4f / 3f)
-        .clip(RoundedCornerShape(16.dp))
-        .background(Color.DarkGray)
-        .onSizeChanged { previewSize = it }
+        .fillMaxWidth(),
+      horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-      AndroidView(
-        modifier = Modifier.fillMaxSize(),
-        factory = { previewView }
+      ModeSegmentedPill(
+        isHandwriting = handwritingMode,
+        enabled = !scanning,
+        onSelect = { switchHandwritingMode(it) },
       )
 
-      // The captured photo covers the camera feed (it was cut to the same shape as this box).
-      val stillImage = remember(captured) { captured?.asImageBitmap() }
-      stillImage?.let { frame ->
-        Image(
-          bitmap = frame,
-          contentDescription = null,
-          contentScale = ContentScale.Crop,
-          modifier = Modifier.fillMaxSize()
-        )
-      }
+      Spacer(Modifier.height(12.dp))
 
-      // Viewfinder Scanner Guide Overlay
-      if (captureMode) {
-        if (captured == null && !scanning) {
-          ViewfinderOverlay()
-          Text(
-            text = "Frame the account details, then tap the shutter",
-            color = Color.White,
-            style = MaterialTheme.typography.labelLarge,
-            modifier = Modifier
-              .align(Alignment.BottomCenter)
-              .padding(bottom = 12.dp)
-          )
-        }
-      } else if (handwritingMode) {
-        HandwritingBandOverlay()
-        if (detectedNuban == null) {
-          Text(
-            text = "Write the bank name and account number inside the box",
-            color = Color.White,
-            style = MaterialTheme.typography.labelLarge,
-            modifier = Modifier
-              .align(Alignment.BottomCenter)
-              .padding(bottom = 12.dp)
-          )
-        }
-      } else {
-        ViewfinderOverlay()
-      }
-
-      if (scanning && captured != null) ScanningSweep()
-      if (noResult && !scanning) {
-        Text(
-          text = if (handwritingMode) "No account number found. Try printed mode or retake."
-                 else "No account number found. Try handwriting mode or retake.",
-          color = Color.White,
-          style = MaterialTheme.typography.labelLarge,
-          modifier = Modifier
-            .align(Alignment.BottomCenter)
-            .background(Color.Black.copy(alpha = 0.6f), RoundedCornerShape(12.dp))
-            .padding(horizontal = 12.dp, vertical = 6.dp)
-        )
-      }
-
-      // Single-pass Canvas for bounding boxes inside the 4:3 viewport
-      Canvas(
+      // 4:3 Camera Feed Container
+      Box(
         modifier = Modifier
-          .fillMaxSize()
-          .then(
-            if (captured != null && !scanning) {
-              Modifier.pointerInput(blocks) {
-                detectTapGestures { tapOffset ->
-                  val hit = blocks.indexOfLast { it.box?.contains(tapOffset) == true }
-                  selectedIndex = when {
-                    hit == -1 || hit == selectedIndex -> null
-                    else -> hit
+          .fillMaxWidth()
+          .aspectRatio(4f / 3f)
+          .clip(RoundedCornerShape(16.dp))
+          .background(Color.DarkGray)
+          .onSizeChanged { previewSize = it }
+      ) {
+        AndroidView(
+          modifier = Modifier.fillMaxSize(),
+          factory = { previewView }
+        )
+
+        val stillImage = remember(captured) { captured?.asImageBitmap() }
+        stillImage?.let { frame ->
+          Image(
+            bitmap = frame,
+            contentDescription = null,
+            contentScale = ContentScale.Crop,
+            modifier = Modifier.fillMaxSize()
+          )
+        }
+
+        // Viewfinder guide & concise mode hint (live only)
+        if (!isFrozen && !scanning) {
+          if (handwritingMode) {
+            HandwritingBandOverlay()
+          } else {
+            ViewfinderOverlay()
+          }
+          if (detectedNuban == null) {
+            Text(
+              text = if (handwritingMode) {
+                "Place handwritten bank & number inside the box"
+              } else {
+                "Point at printed text, or tap shutter to freeze"
+              },
+              color = Color.White,
+              style = MaterialTheme.typography.labelLarge,
+              modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .padding(bottom = 12.dp)
+                .background(Color.Black.copy(alpha = 0.55f), RoundedCornerShape(50.dp))
+                .padding(horizontal = 12.dp, vertical = 6.dp)
+            )
+          }
+        }
+
+        if (scanning && isFrozen) ScanningSweep()
+
+        // Single-pass Canvas for bounding boxes inside the 4:3 viewport
+        Canvas(
+          modifier = Modifier
+            .fillMaxSize()
+            .then(
+              if (isFrozen && !scanning) {
+                Modifier.pointerInput(blocks) {
+                  detectTapGestures { tapOffset ->
+                    val hit = blocks.indexOfLast { it.box?.contains(tapOffset) == true }
+                    selectedIndex = when {
+                      hit == -1 || hit == selectedIndex -> null
+                      else -> hit
+                    }
                   }
                 }
+              } else {
+                Modifier
               }
-            } else {
-              Modifier
-            }
-          )
-      ) {
-        val selectedStroke = 3.dp.toPx()
-        val defaultStroke = 1.5.dp.toPx()
-        val defaultColor = Color.White.copy(alpha = 0.8f)
-        val nubanColor = Color(0xFF00E676)
-
-        blocks.forEachIndexed { index, block ->
-          val r = block.box ?: return@forEachIndexed
-          val selected = index == selectedIndex
-          val color = when {
-            selected -> Color.Yellow
-            block.matchesNuban -> nubanColor
-            else -> defaultColor
-          }
-          drawRect(
-            color = color,
-            topLeft = r.topLeft,
-            size = r.size,
-            style = Stroke(
-              width = if (selected || block.matchesNuban) selectedStroke else defaultStroke
             )
-          )
+        ) {
+          val selectedStroke = 3.dp.toPx()
+          val defaultStroke = 1.5.dp.toPx()
+          val defaultColor = Color.White.copy(alpha = 0.8f)
+          val nubanColor = Color(0xFF00E676)
+
+          blocks.forEachIndexed { index, block ->
+            val r = block.box ?: return@forEachIndexed
+            val selected = index == selectedIndex
+            val color = when {
+              selected -> Color.Yellow
+              block.matchesNuban -> nubanColor
+              else -> defaultColor
+            }
+            drawRect(
+              color = color,
+              topLeft = r.topLeft,
+              size = r.size,
+              style = Stroke(
+                width = if (selected || block.matchesNuban) selectedStroke else defaultStroke
+              )
+            )
+          }
         }
+
+        // Contextual Copy chip anchored to the tapped bounding box when frozen
+        if (isFrozen && !scanning) {
+          val anchor = selectedBlock?.box
+          if (selectedBlock != null && anchor != null) {
+            BoxCopyChip(
+              anchor = anchor,
+              onCopy = {
+                copyText("Recognized text", selectedBlock.text)
+                selectedIndex = null
+              },
+            )
+          }
+
+          // Secondary Copy all pill tucked in the top-right corner of the frozen frame
+          if (blocks.isNotEmpty()) {
+            Surface(
+              onClick = { copyText("Recognized text", allText) },
+              shape = RoundedCornerShape(50.dp),
+              color = Color(0xFF1E1E22).copy(alpha = 0.88f),
+              modifier = Modifier
+                .align(Alignment.TopEnd)
+                .padding(10.dp),
+            ) {
+              Row(
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+              ) {
+                Icon(
+                  imageVector = Icons.Filled.ContentCopy,
+                  contentDescription = "Copy all text",
+                  tint = Color.White,
+                  modifier = Modifier.size(15.dp),
+                )
+                Text(
+                  text = "Copy all",
+                  color = Color.White,
+                  style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                )
+              }
+            }
+          }
+        }
+
+        // One-tap recovery banner when a frozen scan finds no account number
+        if (isFrozen && !scanning && noResult) {
+          Surface(
+            color = Color.Black.copy(alpha = 0.78f),
+            shape = RoundedCornerShape(16.dp),
+            modifier = Modifier
+              .align(Alignment.BottomCenter)
+              .padding(12.dp),
+          ) {
+            Column(
+              horizontalAlignment = Alignment.CenterHorizontally,
+              modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+            ) {
+              Text(
+                text = if (handwritingMode) "No account number found in handwriting"
+                else "No account number found in printed mode",
+                color = Color.White,
+                style = MaterialTheme.typography.labelLarge,
+              )
+              Spacer(Modifier.height(6.dp))
+              FilledTonalButton(onClick = { switchHandwritingMode(!handwritingMode) }) {
+                Text(if (handwritingMode) "Try Printed Mode" else "Scan as Handwriting")
+              }
+            }
+          }
+        }
+      }
+
+      Spacer(Modifier.height(56.dp)) // balances ModeSegmentedPill (44dp) + gap (12dp)
+    }
+
+    // Top Floating Bar: camera utilities only (Flash + Zoom)
+    if (hasFlash || maxZoomRatio > 1f) {
+      Box(
+        modifier = Modifier
+          .align(Alignment.TopCenter)
+          .statusBarsPadding()
+          .padding(top = 16.dp)
+      ) {
+        TopFloatingBar(
+          isTorchOn = isTorchOn,
+          hasFlash = hasFlash,
+          zoomEnabled = !isFrozen && !scanning,
+          zoomRatio = zoomRatio,
+          maxZoomRatio = maxZoomRatio,
+          onToggleFlash = { isTorchOn = !isTorchOn },
+          onToggleZoom = {
+            zoomRatio = if (zoomRatio < 1.8f) {
+              2f.coerceAtMost(maxZoomRatio)
+            } else {
+              1f
+            }
+          },
+        )
       }
     }
 
-    // Top Floating Bar (Flash, Live/Capture, Printed/Handwriting, Zoom, Copy)
-    Box(
-      modifier = Modifier
-        .align(Alignment.TopCenter)
-        .statusBarsPadding()
-        .padding(top = 16.dp)
-    ) {
-      TopFloatingBar(
-        isTorchOn = isTorchOn,
-        hasFlash = hasFlash,
-        captureMode = captureMode,
-        locked = scanning,
-        isHandwriting = handwritingMode,
-        zoomRatio = zoomRatio,
-        maxZoomRatio = maxZoomRatio,
-        onToggleHandwriting = { toggleHandwriting() },
-        onToggleFlash = { isTorchOn = !isTorchOn },
-        onSelectCapture = { selectCaptureMode(it) },
-        onToggleZoom = {
-          zoomRatio = if (zoomRatio < 1.8f) {
-            2f.coerceAtMost(maxZoomRatio)
-          } else {
-            1f
-          }
-        },
-        onCopyAll = { copyText("Recognized text", displayText) },
-        hasText = displayText.isNotEmpty()
-      )
-    }
-
-    // Capture mode: shutter at the bottom (retake once a photo exists)
-    if (captureMode) {
+    // Bottom slot: Shutter when no result card is showing; NubanResultCard takes over when found.
+    val candidate = detectedNuban
+    if (candidate == null) {
       Box(
         modifier = Modifier
           .align(Alignment.BottomCenter)
@@ -907,25 +997,24 @@ fun CameraWithTorchAndOcrScreen() {
           .padding(bottom = 20.dp)
       ) {
         ShutterButton(
-          hasPhoto = captured != null,
+          hasPhoto = isFrozen,
           busy = scanning,
-          onClick = { if (captured != null) clearStill() else takePhoto() }
+          onClick = { if (isFrozen) clearStill() else takePhoto() }
         )
       }
-    }
-
-    // Bottom overlay: Bank details card displayed ONLY when an account number has been identified
-    detectedNuban?.let { candidate ->
+    } else {
       Box(
         modifier = Modifier
           .align(Alignment.BottomCenter)
           .fillMaxWidth()
           .navigationBarsPadding()
-          .padding(start = 20.dp, end = 20.dp, top = 20.dp, bottom = if (captureMode) 112.dp else 20.dp)
+          .padding(20.dp)
       ) {
         NubanResultCard(
           candidate = candidate,
+          isFrozen = isFrozen,
           onCopyAccount = { copyText("NUBAN account number", it) },
+          onDismiss = { dismissResult() },
           onVerify = { accountNum ->
             Toast.makeText(context, "Verifying $accountNum...", Toast.LENGTH_SHORT).show()
           }
@@ -935,21 +1024,19 @@ fun CameraWithTorchAndOcrScreen() {
   }
 }
 
+// ---------------------------------------------------------------------------
+// UI composables
+// ---------------------------------------------------------------------------
+
 @Composable
 private fun TopFloatingBar(
   isTorchOn: Boolean,
   hasFlash: Boolean,
-  captureMode: Boolean,
-  locked: Boolean,
-  isHandwriting: Boolean,
+  zoomEnabled: Boolean,
   zoomRatio: Float,
   maxZoomRatio: Float,
-  onToggleHandwriting: () -> Unit,
   onToggleFlash: () -> Unit,
-  onSelectCapture: (Boolean) -> Unit,
   onToggleZoom: () -> Unit,
-  onCopyAll: () -> Unit,
-  hasText: Boolean
 ) {
   Surface(
     color = Color(0xFF1E1E22).copy(alpha = 0.95f),
@@ -962,7 +1049,6 @@ private fun TopFloatingBar(
       horizontalArrangement = Arrangement.spacedBy(8.dp),
       verticalAlignment = Alignment.CenterVertically
     ) {
-      // 1. Flash Icon Button (Lightning bolt)
       if (hasFlash) {
         IconButton(onClick = onToggleFlash) {
           Icon(
@@ -973,39 +1059,10 @@ private fun TopFloatingBar(
         }
       }
 
-      // 2. Live / Capture mode (two icons, the active one is highlighted)
-      Surface(shape = RoundedCornerShape(50.dp), color = Color(0xFF333338)) {
-        Row(modifier = Modifier.padding(3.dp)) {
-          ModeIcon(Icons.Filled.Videocam, "Live mode", selected = !captureMode, enabled = !locked) { onSelectCapture(false) }
-          ModeIcon(Icons.Filled.PhotoCamera, "Capture mode", selected = captureMode, enabled = !locked) { onSelectCapture(true) }
-        }
-      }
-
-      // 2b. Printed / handwriting mode (Icons)
-      Surface(
-        onClick = onToggleHandwriting,
-        enabled = !locked,
-        shape = RoundedCornerShape(50.dp),
-        color = if (isHandwriting) Color(0xFF007AFF) else Color(0xFF333338)
-      ) {
-        Box(
-          modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp),
-          contentAlignment = Alignment.Center
-        ) {
-          Icon(
-            imageVector = if (isHandwriting) Icons.Filled.Edit else Icons.Filled.TextFields,
-            contentDescription = if (isHandwriting) "Handwriting mode" else "Printed text mode",
-            tint = Color.White,
-            modifier = Modifier.size(20.dp)
-          )
-        }
-      }
-
-      // 3. Zoom Pill Button (1.0x)
       if (maxZoomRatio > 1f) {
         Surface(
           onClick = onToggleZoom,
-          enabled = !captureMode,
+          enabled = zoomEnabled,
           shape = RoundedCornerShape(50.dp),
           color = Color(0xFF333338)
         ) {
@@ -1016,41 +1073,132 @@ private fun TopFloatingBar(
             Text(
               text = String.format(Locale.US, "%.1fx", zoomRatio),
               style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
-              color = Color.White
+              color = if (zoomEnabled) Color.White else Color.White.copy(alpha = 0.45f)
             )
           }
         }
-      }
-
-      // 4. Copy Icon Button (Overlapping pages / ContentCopy)
-      IconButton(
-        enabled = hasText,
-        onClick = onCopyAll
-      ) {
-        Icon(
-          imageVector = Icons.Filled.ContentCopy,
-          contentDescription = "Copy All Text",
-          tint = if (hasText) Color.White else Color(0xFF71717A)
-        )
       }
     }
   }
 }
 
 @Composable
-private fun ModeIcon(icon: androidx.compose.ui.graphics.vector.ImageVector, label: String, selected: Boolean, enabled: Boolean, onClick: () -> Unit) {
+private fun ModeSegmentedPill(
+  isHandwriting: Boolean,
+  enabled: Boolean,
+  onSelect: (Boolean) -> Unit,
+) {
+  Surface(
+    shape = RoundedCornerShape(50.dp),
+    color = Color(0xFF1E1E22).copy(alpha = 0.95f),
+    tonalElevation = 6.dp,
+    modifier = Modifier.heightIn(min = 44.dp),
+  ) {
+    Row(
+      modifier = Modifier.padding(4.dp),
+      horizontalArrangement = Arrangement.spacedBy(4.dp),
+      verticalAlignment = Alignment.CenterVertically,
+    ) {
+      ModeTextTab(
+        label = "Printed",
+        selected = !isHandwriting,
+        enabled = enabled,
+        onClick = { onSelect(false) },
+      )
+      ModeTextTab(
+        label = "Handwriting",
+        selected = isHandwriting,
+        enabled = enabled,
+        onClick = { onSelect(true) },
+      )
+    }
+  }
+}
+
+@Composable
+private fun ModeTextTab(
+  label: String,
+  selected: Boolean,
+  enabled: Boolean,
+  onClick: () -> Unit,
+) {
   Surface(
     onClick = onClick,
     enabled = enabled,
     shape = RoundedCornerShape(50.dp),
-    color = if (selected) Color.White else Color.Transparent
+    color = if (selected) Color.White else Color.Transparent,
   ) {
-    Icon(
-      imageVector = icon,
-      contentDescription = label,
-      tint = if (selected) Color.Black else Color.White,
-      modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp).size(20.dp)
+    Box(
+      modifier = Modifier.padding(horizontal = 18.dp, vertical = 8.dp),
+      contentAlignment = Alignment.Center,
+    ) {
+      Text(
+        text = label,
+        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+        color = when {
+          !enabled && selected -> Color.Black.copy(alpha = 0.6f)
+          !enabled -> Color.White.copy(alpha = 0.4f)
+          selected -> Color.Black
+          else -> Color.White.copy(alpha = 0.85f)
+        },
+      )
+    }
+  }
+}
+
+/** Places a compact Copy chip centered above [anchor], flipping below if near the top edge. */
+@Composable
+private fun BoxCopyChip(
+  anchor: Rect,
+  onCopy: () -> Unit,
+) {
+  Layout(
+    modifier = Modifier.fillMaxSize(),
+    content = {
+      Surface(
+        onClick = onCopy,
+        shape = RoundedCornerShape(50.dp),
+        color = Color(0xFF1C1C1E).copy(alpha = 0.94f),
+        border = BorderStroke(1.dp, Color.Yellow.copy(alpha = 0.9f)),
+        shadowElevation = 6.dp,
+      ) {
+        Row(
+          modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+          Icon(
+            imageVector = Icons.Filled.ContentCopy,
+            contentDescription = "Copy selected text",
+            tint = Color.Yellow,
+            modifier = Modifier.size(16.dp),
+          )
+          Text(
+            text = "Copy",
+            color = Color.White,
+            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+          )
+        }
+      }
+    },
+  ) { measurables, constraints ->
+    val placeable = measurables.first().measure(
+      constraints.copy(minWidth = 0, minHeight = 0)
     )
+    val margin = 8.dp.roundToPx()
+    val gap = 6.dp.roundToPx()
+
+    val maxX = (constraints.maxWidth - placeable.width - margin).coerceAtLeast(margin)
+    val x = (anchor.center.x - placeable.width / 2f).roundToInt().coerceIn(margin, maxX)
+
+    val aboveY = anchor.top.roundToInt() - gap - placeable.height
+    val belowY = anchor.bottom.roundToInt() + gap
+    val maxY = (constraints.maxHeight - placeable.height - margin).coerceAtLeast(margin)
+    val y = if (aboveY >= margin) aboveY.coerceAtMost(maxY) else belowY.coerceIn(margin, maxY)
+
+    layout(constraints.maxWidth, constraints.maxHeight) {
+      placeable.placeRelative(x, y)
+    }
   }
 }
 
@@ -1161,7 +1309,9 @@ private fun HandwritingBandOverlay() {
 @Composable
 private fun NubanResultCard(
   candidate: NubanCandidate,
+  isFrozen: Boolean,
   onCopyAccount: (String) -> Unit,
+  onDismiss: () -> Unit,
   onVerify: (String) -> Unit
 ) {
   Surface(
@@ -1174,7 +1324,6 @@ private fun NubanResultCard(
       modifier = Modifier.padding(22.dp),
       verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-      // 1. Header Row: Status Circle Dot + "BANK DETECTED •" + MoreVert Icon
       Row(
         modifier = Modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically,
@@ -1207,19 +1356,35 @@ private fun NubanResultCard(
           )
         }
 
-        IconButton(
-          onClick = { /* More actions for detected bank details */ },
-          modifier = Modifier.size(24.dp)
+        Row(
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-          Icon(
-            imageVector = Icons.Filled.MoreVert,
-            contentDescription = "More Actions",
-            tint = Color(0xFFA1A1AA)
-          )
+          IconButton(
+            onClick = { /* More actions for detected bank details */ },
+            modifier = Modifier.size(28.dp)
+          ) {
+            Icon(
+              imageVector = Icons.Filled.MoreVert,
+              contentDescription = "More Actions",
+              tint = Color(0xFFA1A1AA),
+              modifier = Modifier.size(20.dp)
+            )
+          }
+          IconButton(
+            onClick = onDismiss,
+            modifier = Modifier.size(28.dp)
+          ) {
+            Icon(
+              imageVector = Icons.Filled.Close,
+              contentDescription = if (isFrozen) "Retake" else "Dismiss",
+              tint = Color(0xFFE4E4E7),
+              modifier = Modifier.size(20.dp)
+            )
+          }
         }
       }
 
-      // 2. Large Bold Monospace Account Number
       Text(
         text = candidate.number,
         style = MaterialTheme.typography.displayMedium.copy(
