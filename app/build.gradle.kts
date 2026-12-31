@@ -29,6 +29,10 @@ android {
     ndk {
       abiFilters += abis
     }
+
+    androidResources {
+      noCompress += listOf("onnx")
+    }
   }
 
   buildTypes {
@@ -51,8 +55,6 @@ android {
   buildFeatures {
     compose = true
   }
-
-  androidResources { noCompress += "tflite" }
 
   testOptions { unitTests.isReturnDefaultValues = true }
 }
@@ -79,7 +81,7 @@ dependencies {
   implementation(libs.androidx.camera.lifecycle)
   implementation(libs.androidx.camera.view)
   implementation(libs.google.mlkit.text)
-  implementation("com.google.ai.edge.litert:litert:2.3.0")
+  implementation(libs.onnxruntime.android)
   androidTestImplementation("androidx.test.ext:junit:1.2.1")
   androidTestImplementation("androidx.test:runner:1.6.2")
 }

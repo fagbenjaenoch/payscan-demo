@@ -57,15 +57,16 @@ object AnalysisPolicy {
   /** Slower polling once a HIGH-confidence NUBAN is locked, to reduce thermal/battery load. */
   const val LOCKED_INTERVAL_MS = 900L
 
-  /** Handwriting frames skip ML Kit and are cheap, so they can be read more often. */
-  const val HANDWRITING_INTERVAL_MS = 250L
+  /** Handwriting runs PaddleOCR det + rec, so throttle slightly more than the printed fast path. */
+  const val HANDWRITING_INTERVAL_MS = 500L
 
   fun minInterval(handwriting: Boolean, locked: Boolean): Long = when {
-    handwriting -> HANDWRITING_INTERVAL_MS
     locked -> LOCKED_INTERVAL_MS
+    handwriting -> HANDWRITING_INTERVAL_MS
     else -> ACTIVE_INTERVAL_MS
   }
 }
+
 
 /** Lets one frame through per interval. Call from the analyzer thread only. */
 class AnalysisThrottle {
