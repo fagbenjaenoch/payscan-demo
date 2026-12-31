@@ -279,6 +279,8 @@ class OcrAnalyzer(
     digitModel = null
   }
 
+  fun resetHandwriting() = handwritingReader?.reset()
+
   @OptIn(ExperimentalGetImage::class)
   override fun analyze(imageProxy: ImageProxy) {
     val now = SystemClock.elapsedRealtime()
