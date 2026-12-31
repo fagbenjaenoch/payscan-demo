@@ -14,6 +14,7 @@ import android.os.Bundle
 import android.os.SystemClock
 import android.provider.Settings
 import android.util.Size
+import android.util.Log
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -124,9 +125,6 @@ private const val BAND_LEFT = 0.05f
 private const val BAND_RIGHT = 0.95f
 private const val BAND_TOP = 0.18f
 private const val BAND_BOTTOM = 0.82f
-
-/** Height of the zone picture the handwriting reader works on (width follows the zone's shape). */
-private const val ZONE_STRIP_H = 288
 
 /** Target analysis resolution. Higher than CameraX's 640x480 default so small print is readable. */
 private val ANALYSIS_SIZE = Size(1280, 720)
@@ -263,20 +261,22 @@ class OcrAnalyzer(
   private val released = AtomicBoolean(false)
   private val throttle = AnalysisThrottle()
 
-  // Handwriting pipeline. Created lazily and used ONLY on the analyzer thread (LiteRT needs that).
-  private var digitModel: LiteRtDigitModel? = null
-  private var handwritingReader: HandwritingReader? = null
+  // Handwriting pipeline (PaddleOCR PP-OCRv6_tiny via ONNX Runtime). Analyzer thread only.
+  private var paddleOcr: PaddleOcrEngine? = null
+  private val handwritingFilter = HandwritingNubanFilter()
   private var wasHandwriting = false
   private var modelFailed = false
 
   /** Call before closing the recognizer so late frames/results are ignored safely. */
   fun release() = released.set(true)
 
+  /** Clears handwriting frame-voting history (call alongside nubanFilter.reset()). */
+  fun resetHandwriting() = handwritingFilter.reset()
+
   /** Run this on the analyzer executor, after [release], so it cannot overlap a frame. */
   fun closeModel() {
-    handwritingReader = null
-    digitModel?.close()
-    digitModel = null
+    paddleOcr?.close()
+    paddleOcr = null
   }
 
   @OptIn(ExperimentalGetImage::class)
@@ -296,7 +296,8 @@ class OcrAnalyzer(
 
     if (handwriting != wasHandwriting) {      // mode just changed: start both pipelines fresh
       wasHandwriting = handwriting
-      handwritingReader?.reset()
+      handwritingFilter.reset()
+      nubanFilter.reset()
       modelFailed = false
     }
     if (handwriting) {
@@ -342,31 +343,38 @@ class OcrAnalyzer(
     }
   }
 
-  /** Handwriting path: Y plane -> writing zone -> lines -> characters -> number + bank. Always closes [imageProxy]. */
+  /** Handwriting path: YUV ROI inside dashed band -> PaddleOCR det+rec -> fuzzy bank + NUBAN filter. */
   private fun analyzeHandwriting(imageProxy: ImageProxy) {
     try {
       if (modelFailed) return
       val size = viewSize()
       if (size.width == 0 || size.height == 0) return
 
-      val reader = handwritingReader
-        ?: HandwritingReader(ensureModel() ?: return).also { handwritingReader = it }
-
-      val plane = imageProxy.planes[0]
-      val roi = RoiRect(
+      val engine = ensurePaddle() ?: return
+      val roi = PaddleRoi(
         size.width * BAND_LEFT, size.height * BAND_TOP,
         size.width * BAND_RIGHT, size.height * BAND_BOTTOM
       )
-      val strip = StripExtractor.extract(
-        plane.buffer, plane.rowStride, plane.pixelStride,
-        imageProxy.width, imageProxy.height, imageProxy.imageInfo.rotationDegrees,
-        size.width, size.height, roi, ZONE_STRIP_H
-      ) ?: return
+      val output = engine.recognizeFrame(imageProxy, size.width, size.height, roi)
+      if (released.get()) return
 
-      val result = reader.read(strip)
-      val candidate = result.candidate
-      if (result.status == ReadStatus.OK && candidate != null && !released.get()) {
-        onResult(OcrScanResult(emptyList(), candidate))
+      Log.d(
+        "PaddleBench",
+        "live det=${output.detMs}ms rec=${output.recMs}ms total=${output.totalMs}ms " +
+            "lines=${output.lines.size} " +
+            output.lines.joinToString(" | ") { "${it.rawText}->${it.text}(${it.decodedMode})" }
+      )
+
+      val confirmedNuban = handwritingFilter.filter(output.lines)
+      val blocks = output.lines.map { line ->
+        val rect = Rect(line.box.left, line.box.top, line.box.right, line.box.bottom)
+        val matches = confirmedNuban != null &&
+            NubanExtractor.containsNumber(line.text, confirmedNuban.number)
+        OcrBlock(line.text, rect, matches)
+      }
+
+      if (blocks.isNotEmpty() || confirmedNuban != null) {
+        onResult(OcrScanResult(blocks, confirmedNuban))
       }
     } catch (_: Exception) {
       // A bad frame must never crash the analyzer.
@@ -375,15 +383,15 @@ class OcrAnalyzer(
     }
   }
 
-  /** The LiteRT model, created on first use. Analyzer thread only. Null (and the user told) if it cannot load. */
-  private fun ensureModel(): LiteRtDigitModel? {
-    digitModel?.let { return it }
+  /** PaddleOCR engine, created on first use. Analyzer thread only. Null (and user told) if it cannot load. */
+  private fun ensurePaddle(): PaddleOcrEngine? {
+    paddleOcr?.let { return it }
     if (modelFailed) return null
     return try {
-      LiteRtDigitModel(appContext).also { digitModel = it }
+      PaddleOcrEngine(appContext).also { paddleOcr = it }
     } catch (e: Throwable) {
       modelFailed = true
-      onHandwritingUnavailable("Handwriting model could not be loaded: ${e.message}")
+      onHandwritingUnavailable("PaddleOCR model could not be loaded: ${e.message}")
       null
     }
   }
@@ -420,10 +428,46 @@ class OcrAnalyzer(
   }
 
   private fun handwritingStill(bitmap: Bitmap): OcrScanResult? {
-    val model = ensureModel() ?: return null
-    val result = StillReader.read(bitmap.toGrayStrip(), StillReader.newReader(model))
-    return OcrScanResult(emptyList(), result.candidate)
+    val engine = ensurePaddle() ?: return null
+    val roi = PaddleRoi(
+      bitmap.width * BAND_LEFT,
+      bitmap.height * BAND_TOP,
+      bitmap.width * BAND_RIGHT,
+      bitmap.height * BAND_BOTTOM
+    )
+    var output = engine.recognizeBitmap(bitmap, roi)
+    if (output.lines.isEmpty()) {
+      output = engine.recognizeBitmap(bitmap, null)
+    }
+    val size = viewSize()
+    val nuban = handwritingFilter.pickStill(output.lines)
+
+    Log.d(
+      "PaddleBench",
+      "still det=${output.detMs}ms rec=${output.recMs}ms total=${output.totalMs}ms " +
+          "lines=${output.lines.size} " +
+          output.lines.joinToString(" | ") { "${it.rawText}->${it.text}(${it.decodedMode})" }
+    )
+
+    val blocks = output.lines.map { line ->
+      val rect = mapToView(
+        android.graphics.Rect(
+          line.box.left.toInt(),
+          line.box.top.toInt(),
+          line.box.right.toInt(),
+          line.box.bottom.toInt(),
+        ),
+        bitmap.width, bitmap.height, size
+      )
+      OcrBlock(
+        line.text,
+        rect,
+        nuban != null && NubanExtractor.containsNumber(line.text, nuban.number)
+      )
+    }
+    return OcrScanResult(blocks, nuban)
   }
+
 
   private fun printedStill(bitmap: Bitmap, onDone: (OcrScanResult?) -> Unit) {
     recognizer.process(InputImage.fromBitmap(bitmap, 0))
@@ -639,6 +683,7 @@ fun CameraWithTorchAndOcrScreen() {
         blocks = emptyList()
         detectedNuban = null
         nubanFilter.reset()
+        analyzerRef?.resetHandwriting()
       }
     }
   }
@@ -703,12 +748,14 @@ fun CameraWithTorchAndOcrScreen() {
     captureMode = on
     clearStill()
     nubanFilter.reset()
+    analyzerRef?.resetHandwriting()
   }
 
   fun toggleHandwriting() {
     handwritingMode = !handwritingMode
     selectedIndex = null
     nubanFilter.reset()
+    analyzerRef?.resetHandwriting()
     val still = captured
     if (captureMode && still != null) {
       // Same photo, other reader: use the earlier result if there is one, otherwise scan again.
