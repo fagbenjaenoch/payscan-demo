@@ -31,16 +31,4 @@ fun ImageProxy.toViewBitmap(viewW: Int, viewH: Int): Bitmap {
   }
 }
 
-/** Greyscale copy, one row at a time so no second full-size int array is needed. */
-fun Bitmap.toGrayStrip(): GrayStrip {
-  val w = width
-  val h = height
-  val out = ByteArray(w * h)
-  val row = IntArray(w)
-  for (y in 0 until h) {
-    getPixels(row, 0, w, 0, y, w, 1)
-    val base = y * w
-    for (x in 0 until w) out[base + x] = Luma.of(row[x]).toByte()
-  }
-  return GrayStrip(w, h, out)
-}
+
