@@ -1,27 +1,12 @@
 package com.fagbenjaenoch.payscandemo
 
 /*
- * Fully offline account-number filter for ML Kit OCR output. No Android or ML Kit
+ * Fully offline account-number filter for ML Kit / PaddleOCR output. No Android or ML Kit
  * dependencies, so it can be unit-tested on the JVM.
  *
  * Finds two kinds of numbers:
- *   - BANK_NUBAN: 10-digit commercial bank numbers, verified with the NUBAN checksum
+ *   - BANK_NUBAN: 10-digit commercial bank / OFI numbers, verified with the NUBAN checksum
  *   - WALLET:     fintech numbers = Nigerian mobile number minus the leading 0 (no checksum exists)
- *
- * Usage (BUNDLED ML Kit model `com.google.mlkit:text-recognition`, so nothing is downloaded):
- *
- *   val voter = FrameVoter()                       // one per camera session, main thread only
- *
- *   // per frame: one string per recognized line
- *   val matches = NubanExtractor.extractFromLines(lineTexts)   // List<LineMatch>
- *   val stable  = voter.submit(matches.map { it.candidate })   // accepted after 2-3 frames
- *
- * Sanity checks:
- *   "GTBank 0000000018"                    -> BANK_NUBAN, HIGH   (058 + 000000001 -> check digit 8)
- *   "OPay 8031234567"                      -> WALLET, MEDIUM
- *   "Account no: 8031234567"               -> WALLET, MEDIUM     (bare form + keyword)
- *   "Account no: +234 803 123 4567"        -> WALLET, LOW        (phone form + keyword)
- *   "Call 08031234567"                     -> dropped            (just a phone number)
  */
 
 enum class Confidence { HIGH, MEDIUM, LOW }
@@ -39,11 +24,30 @@ data class NubanCandidate(
   val bank: Bank? = null,
   val fintech: Fintech? = null,
   val suggestedFix: String? = null,
-  /** Handwriting only: the model's confidence (0..1) for each digit of [number], so the UI can highlight weak ones. */
+  /** Handwriting only: optional per-digit confidence (0..1) for highlighting weak digits. */
   val digitProbs: List<Float>? = null,
 )
 
-/** A candidate plus the index of the OCR line it was found on (so the UI can draw a box around it). */
+/** Pure-Kotlin bounding box (any consistent coordinate space, e.g. image or PreviewView pixels). */
+data class LineBounds(
+  val left: Float,
+  val top: Float,
+  val right: Float,
+  val bottom: Float,
+) {
+  val width: Float get() = (right - left).coerceAtLeast(0f)
+  val height: Float get() = (bottom - top).coerceAtLeast(0f)
+  val centerX: Float get() = (left + right) / 2f
+  val centerY: Float get() = (top + bottom) / 2f
+}
+
+/** One OCR line with optional bounding box for spatial bank-to-account pairing. */
+data class PositionedLine(
+  val text: String,
+  val bounds: LineBounds? = null,
+)
+
+/** A candidate plus the index of the OCR line it was found on (so the UI can link/highlight boxes). */
 data class LineMatch(val candidate: NubanCandidate, val lineIndex: Int)
 
 /** Matches whole-word aliases; returns an item only if exactly one item is mentioned. */
@@ -59,7 +63,10 @@ internal class AliasIndex<T : Any>(items: List<T>, aliases: (T) -> List<String>)
   }
 }
 
-/** Starter list of 3-digit CBN codes. Verify against the current CBN/NIBSS list and keep it updatable. */
+/**
+ * Starter list of CBN/NIBSS bank codes (3-digit DMB codes or 6-digit OFI/PMB codes).
+ * Verify every code against the official CBN/NIBSS list and keep it updatable.
+ */
 object BankDirectory {
   val banks = listOf(
     Bank("044", "Access Bank", listOf("access bank")),
@@ -85,6 +92,10 @@ object BankDirectory {
     Bank("102", "Titan Trust Bank", listOf("titan trust")),
     Bank("103", "Globus Bank", listOf("globus")),
     Bank("100", "SunTrust Bank", listOf("suntrust")),
+    // TODO: Verify against official CBN/NIBSS list before uncommenting:
+    // Bank("105", "PremiumTrust Bank", listOf("premium trust", "premiumtrust")),
+    // Bank("<6-digit-OFI-code>", "Jubilee Life Mortgage Bank", listOf("jubilee life", "jubilee mortgage")),
+    // Bank("<6-digit-OFI-code>", "Haggai Mortgage Bank", listOf("haggai mortgage", "haggai")),
   )
 
   private val index = AliasIndex(banks) { it.aliases }
@@ -104,8 +115,9 @@ object FintechDirectory {
 }
 
 object NubanValidator {
-  // Weights applied to the 12 digits of: bankCode(3) + first 9 digits of the account.
-  private val SEEDS = intArrayOf(3, 7, 3, 3, 7, 3, 3, 7, 3, 3, 7, 3)
+  // Repeating 3,7,3 weights for 3-digit DMB + 9-digit serial (12) and 6-digit OFI + 9-digit serial (15).
+  private val SEEDS_3 = intArrayOf(3, 7, 3, 3, 7, 3, 3, 7, 3, 3, 7, 3)
+  private val SEEDS_6 = intArrayOf(3, 7, 3, 3, 7, 3, 3, 7, 3, 3, 7, 3, 3, 7, 3)
 
   // Digits OCR commonly mixes up, used for single-digit correction.
   private val LOOKALIKES = mapOf(
@@ -114,18 +126,25 @@ object NubanValidator {
   )
 
   fun checkDigit(bankCode: String, serial9: String): Int {
+    val seeds = when (bankCode.length) {
+      3 -> SEEDS_3
+      6 -> SEEDS_6
+      else -> error("Unsupported bank code length: ${bankCode.length}")
+    }
+    require(serial9.length == 9) { "serial9 must be 9 digits" }
     val digits = bankCode + serial9
     var sum = 0
-    for (i in digits.indices) sum += (digits[i] - '0') * SEEDS[i]
+    for (i in digits.indices) sum += (digits[i] - '0') * seeds[i]
     val r = 10 - (sum % 10)
     return if (r == 10) 0 else r
   }
 
   fun isValid(bankCode: String, account: String): Boolean =
-    bankCode.length == 3 &&
-        account.length == 10 &&
-        account.all(Char::isDigit) &&
-        checkDigit(bankCode, account.substring(0, 9)) == account[9] - '0'
+    (bankCode.length == 3 || bankCode.length == 6) &&
+      bankCode.all(Char::isDigit) &&
+      account.length == 10 &&
+      account.all(Char::isDigit) &&
+      checkDigit(bankCode, account.substring(0, 9)) == account[9] - '0'
 
   /** Banks for which this number is checksum-valid. Weak evidence on its own. */
   fun banksPassing(account: String): List<Bank> =
@@ -145,8 +164,6 @@ object NubanValidator {
 }
 
 object WalletNumber {
-  // National mobile numbers (without the leading 0) start 70x, 80x, 81x, 90x, 91x.
-  // Prefix families change over time; keep this configurable.
   private val PREFIX = Regex("^(70|80|81|90|91)\\d{8}$")
 
   /** Shape check only (about 6% of random 10-digit numbers pass). There is no checksum. */
@@ -160,20 +177,32 @@ object NubanExtractor {
   )
 
   private const val C = "[0-9OoIl|SsBZz]"
-
-  // A 10-digit number can have at most 2 letter lookalikes, so a line needs >= 8 real digits.
   private const val MIN_DIGITS = 8
 
-  // Bare 10 digit-like characters (optional space/dash/dot between), not touching other letters/digits.
+  private const val MAX_ABOVE_GAP_FACTOR = 4.5f
+  private const val MAX_BELOW_GAP_FACTOR = 2.5f
+  private const val MAX_ABOVE_LINES = 4
+  private const val MAX_BELOW_LINES = 2
+
   private val CANDIDATE =
     Regex("(?<![0-9A-Za-z])$C(?:[ \\-.]?$C){9}(?![0-9A-Za-z])")
 
-  // Phone forms: 0803..., +234 803..., 234803... (11 or 13 digits). Wallet numbers only.
   private val PHONE_LONG = Regex(
     "(?<![0-9A-Za-z])(?:\\+?234|[0Oo])[ \\-.]?[789]$C(?:[ \\-.]?$C){8}(?![0-9A-Za-z])"
   )
 
   private val KEYWORD = Regex("\\b(account|acct|a/c|nuban)\\b", RegexOption.IGNORE_CASE)
+
+  private data class RawHit(
+    val lineIndex: Int,
+    val number: String,
+    val bareForm: Boolean,
+    val range: IntRange,
+  )
+
+  private data class InstitutionHit(val bank: Bank? = null, val fintech: Fintech? = null) {
+    val isEmpty: Boolean get() = bank == null && fintech == null
+  }
 
   private data class Context(val bank: Bank?, val fintech: Fintech?, val hasKeyword: Boolean)
 
@@ -181,61 +210,80 @@ object NubanExtractor {
   fun extract(frameText: String): List<NubanCandidate> =
     extractFromLines(listOf(frameText)).map { it.candidate }
 
+  /** Backward-compatible text-only entry point (uses line order without coordinates). */
+  fun extractFromLines(lines: List<String>): List<LineMatch> =
+    extractFromPositionedLines(lines.map { PositionedLine(it) })
+
   /**
-   * Scans one frame. Bank / fintech / keyword context is taken from ALL lines (the bank name is
-   * usually on a different line from the number), but numbers are matched line by line so each
-   * result carries the line it came from. Frames with fewer than 8 digits cost almost nothing.
+   * Scans one frame with spatial per-account bank/fintech pairing so stacked or multi-column
+   * flyers do not bleed bank names across accounts.
+   *
+   * [hasKeyword] stays document-wide because headers like "Account Name: ..." often apply
+   * to every account listed underneath.
    */
-  fun extractFromLines(lines: List<String>): List<LineMatch> {
-    if (lines.isEmpty() || countDigits(lines) < MIN_DIGITS) return emptyList()
+  fun extractFromPositionedLines(
+    lines: List<PositionedLine>,
+    fuzzyBank: ((String) -> Bank?)? = null,
+    fuzzyFintech: ((String) -> Fintech?)? = null,
+  ): List<LineMatch> {
+    if (lines.isEmpty() || lines.sumOf { countDigits(it.text) } < MIN_DIGITS) return emptyList()
 
-    val joined = lines.joinToString("\n")
-    val ctx = Context(
-      bank = BankDirectory.findIn(joined),
-      fintech = FintechDirectory.findIn(joined),
-      hasKeyword = KEYWORD.containsMatchIn(joined),
-    )
-
-    val seen = HashSet<String>()
-    val out = ArrayList<LineMatch>()
+    // 1) Collect all valid-shape account hits per line first.
+    val hitsByLine = HashMap<Int, List<RawHit>>()
     for (i in lines.indices) {
-      val line = lines[i]
-      if (countDigits(line) < MIN_DIGITS) continue
-      for (candidate in scan(line, ctx)) {
-        if (seen.add(candidate.number)) out += LineMatch(candidate, i)
+      val lineText = lines[i].text
+      if (countDigits(lineText) < MIN_DIGITS) continue
+      val hits = findRawHits(i, lineText)
+      if (hits.isNotEmpty()) hitsByLine[i] = hits
+    }
+    if (hitsByLine.isEmpty()) return emptyList()
+
+    val accountLineIndices = hitsByLine.keys
+    val hasKeyword = lines.any { KEYWORD.containsMatchIn(it.text) }
+
+    // Precompute exact/fuzzy bank+fintech matches for non-number header lines.
+    val headerMatches = arrayOfNulls<InstitutionHit>(lines.size)
+    for (i in lines.indices) {
+      if (i in accountLineIndices) continue
+      val m = matchInstitution(lines[i].text, fuzzyBank, fuzzyFintech)
+      if (!m.isEmpty) headerMatches[i] = m
+    }
+
+    // 2) Pair each account hit strictly with its own line or nearest unowned header line.
+    val bestByNumber = LinkedHashMap<String, LineMatch>()
+    for ((lineIdx, lineHits) in hitsByLine) {
+      val lineText = lines[lineIdx].text
+      for (pos in lineHits.indices) {
+        val hit = lineHits[pos]
+        val inst = resolveInstitution(
+          lines = lines,
+          accountLineIndices = accountLineIndices,
+          headerMatches = headerMatches,
+          lineIdx = lineIdx,
+          lineText = lineText,
+          lineHits = lineHits,
+          hitPos = pos,
+          fuzzyBank = fuzzyBank,
+          fuzzyFintech = fuzzyFintech,
+        )
+        val ctx = Context(bank = inst.bank, fintech = inst.fintech, hasKeyword = hasKeyword)
+        val candidate = classify(hit.number, hit.bareForm, ctx) ?: continue
+        val prev = bestByNumber[candidate.number]
+        if (prev == null || isBetterMatch(candidate, prev.candidate)) {
+          bestByNumber[candidate.number] = LineMatch(candidate, lineIdx)
+        }
       }
     }
-    return out
-  }
 
-  private fun countDigits(s: String): Int {
-    var n = 0
-    for (ch in s) if (ch in '0'..'9') n++
-    return n
-  }
-
-  private fun countDigits(lines: List<String>): Int = lines.sumOf { countDigits(it) }
-
-  private fun scan(text: String, ctx: Context): Collection<NubanCandidate> {
-    val out = LinkedHashMap<String, NubanCandidate>()
-
-    // 1) Phone forms (11 or 13 digits): reduce to the 10-digit national number.
-    val longRanges = mutableListOf<IntRange>()
-    for (m in PHONE_LONG.findAll(text)) {
-      longRanges += m.range
-      val national = nationalNumber(m.value) ?: continue
-      classify(national, bareForm = false, ctx)?.let { out.putIfAbsent(national, it) }
-    }
-
-    // 2) Bare 10-digit numbers (skip anything already covered by a phone-form match).
-    for (m in CANDIDATE.findAll(text)) {
-      if (longRanges.any { it.first <= m.range.last && m.range.first <= it.last }) continue
-      val number = normalize(m.value) ?: continue
-      if (number.length != 10) continue
-      if (number.toSet().size <= 2) continue // 0000000000, 1212121212, ...
-      classify(number, bareForm = true, ctx)?.let { out.putIfAbsent(number, it) }
-    }
-    return out.values
+    // 3) Deterministic sort: confidence -> named bank/fintech -> top-to-bottom -> number.
+    return bestByNumber.values.sortedWith(
+      compareBy<LineMatch>(
+        { it.candidate.confidence.ordinal },
+        { if (hasInstitution(it.candidate)) 0 else 1 },
+        { lines[it.lineIndex].bounds?.top ?: it.lineIndex.toFloat() },
+        { it.candidate.number },
+      )
+    )
   }
 
   /** True if [blockText], after dropping separators and fixing letter lookalikes, contains [number]. */
@@ -244,7 +292,196 @@ object NubanExtractor {
     return number in cleaned
   }
 
-  /** Strips separators, fixes letter lookalikes, and rejects runs with more than 2 letters. */
+  private fun findRawHits(lineIndex: Int, text: String): List<RawHit> {
+    val out = ArrayList<RawHit>()
+    val longRanges = ArrayList<IntRange>()
+
+    for (m in PHONE_LONG.findAll(text)) {
+      longRanges += m.range
+      val national = nationalNumber(m.value) ?: continue
+      out += RawHit(lineIndex, national, bareForm = false, range = m.range)
+    }
+
+    for (m in CANDIDATE.findAll(text)) {
+      if (longRanges.any { it.first <= m.range.last && m.range.first <= it.last }) continue
+      val number = normalize(m.value) ?: continue
+      if (number.length != 10) continue
+      if (number.toSet().size <= 2) continue // 0000000000, 1212121212, ...
+      out += RawHit(lineIndex, number, bareForm = true, range = m.range)
+    }
+
+    return out.sortedBy { it.range.first }
+  }
+
+  private fun resolveInstitution(
+    lines: List<PositionedLine>,
+    accountLineIndices: Set<Int>,
+    headerMatches: Array<InstitutionHit?>,
+    lineIdx: Int,
+    lineText: String,
+    lineHits: List<RawHit>,
+    hitPos: Int,
+    fuzzyBank: ((String) -> Bank?)?,
+    fuzzyFintech: ((String) -> Fintech?)?,
+  ): InstitutionHit {
+    // 2a) Same line first (slices between hits when multiple accounts share one line).
+    val sameLine = if (lineHits.size == 1) {
+      matchInstitution(lineText, fuzzyBank, fuzzyFintech)
+    } else {
+      val hit = lineHits[hitPos]
+      val prevEnd = if (hitPos == 0) 0 else lineHits[hitPos - 1].range.last + 1
+      val before = matchInstitution(lineText.substring(prevEnd, hit.range.last + 1), fuzzyBank, fuzzyFintech)
+      if (!before.isEmpty) before else {
+        val nextStart = if (hitPos == lineHits.lastIndex) lineText.length else lineHits[hitPos + 1].range.first
+        matchInstitution(lineText.substring(hit.range.first, nextStart), fuzzyBank, fuzzyFintech)
+      }
+    }
+    if (!sameLine.isEmpty) return sameLine
+
+    // 2b) Nearest aligned header line ABOVE (primary flyer/receipt convention).
+    findHeaderAbove(lines, accountLineIndices, headerMatches, lineIdx)?.let { return it }
+
+    // 2c) Nearest aligned line BELOW, guarded so it cannot steal the next account's header.
+    findHeaderBelow(lines, accountLineIndices, headerMatches, lineIdx)?.let { return it }
+
+    return InstitutionHit()
+  }
+
+  private fun findHeaderAbove(
+    lines: List<PositionedLine>,
+    accountLineIndices: Set<Int>,
+    headerMatches: Array<InstitutionHit?>,
+    numIdx: Int,
+  ): InstitutionHit? {
+    val numBounds = lines[numIdx].bounds
+    if (numBounds != null) {
+      var bestDist = Float.MAX_VALUE
+      var best: InstitutionHit? = null
+      for (j in lines.indices) {
+        if (j == numIdx || j in accountLineIndices) continue
+        val inst = headerMatches[j] ?: continue
+        val hb = lines[j].bounds ?: continue
+        if (hb.centerY >= numBounds.centerY) continue
+        if (!isHorizontallyAligned(numBounds, hb)) continue
+        val gap = numBounds.top - hb.bottom
+        if (gap > MAX_ABOVE_GAP_FACTOR * maxOf(numBounds.height, hb.height, 1f)) continue
+        val blocked = accountLineIndices.any { k ->
+          if (k == numIdx) return@any false
+          val kb = lines[k].bounds ?: return@any false
+          isHorizontallyAligned(kb, numBounds) && isBetweenVertically(kb, hb, numBounds)
+        }
+        if (blocked) continue
+        val dist = numBounds.centerY - hb.centerY
+        if (dist < bestDist) {
+          bestDist = dist
+          best = inst
+        }
+      }
+      return best
+    }
+
+    // Text-only fallback (no bounding boxes).
+    for (j in (numIdx - 1) downTo maxOf(0, numIdx - MAX_ABOVE_LINES)) {
+      if (j in accountLineIndices) break
+      headerMatches[j]?.let { return it }
+    }
+    return null
+  }
+
+  private fun findHeaderBelow(
+    lines: List<PositionedLine>,
+    accountLineIndices: Set<Int>,
+    headerMatches: Array<InstitutionHit?>,
+    numIdx: Int,
+  ): InstitutionHit? {
+    val numBounds = lines[numIdx].bounds
+    if (numBounds != null) {
+      var bestDist = Float.MAX_VALUE
+      var best: InstitutionHit? = null
+      for (j in lines.indices) {
+        if (j == numIdx || j in accountLineIndices) continue
+        val inst = headerMatches[j] ?: continue
+        val hb = lines[j].bounds ?: continue
+        if (hb.centerY <= numBounds.centerY) continue
+        if (!isHorizontallyAligned(numBounds, hb)) continue
+        val gap = hb.top - numBounds.bottom
+        if (gap > MAX_BELOW_GAP_FACTOR * maxOf(numBounds.height, hb.height, 1f)) continue
+        val blocked = accountLineIndices.any k@{ k ->
+          if (k == numIdx) return@k false
+          val kb = lines[k].bounds ?: return@k false
+          isHorizontallyAligned(kb, numBounds) && isBetweenVertically(kb, numBounds, hb)
+        }
+        if (blocked) continue
+
+        // Ownership guard: do not steal a header that belongs to the account directly below it.
+        var nearestBelowBounds: LineBounds? = null
+        var nearestBelowDist = Float.MAX_VALUE
+        for (k in accountLineIndices) {
+          if (k == numIdx) continue
+          val kb = lines[k].bounds ?: continue
+          if (kb.centerY <= hb.centerY || !isHorizontallyAligned(kb, hb)) continue
+          val d = kb.centerY - hb.centerY
+          if (d < nearestBelowDist) {
+            nearestBelowDist = d
+            nearestBelowBounds = kb
+          }
+        }
+        if (nearestBelowBounds != null) {
+          val gapToOwnerBelow = (nearestBelowBounds.top - hb.bottom).coerceAtLeast(0f)
+          if (gap.coerceAtLeast(0f) >= gapToOwnerBelow * 0.6f) continue
+        }
+
+        val dist = hb.centerY - numBounds.centerY
+        if (dist < bestDist) {
+          bestDist = dist
+          best = inst
+        }
+      }
+      return best
+    }
+
+    // Text-only fallback: stop if j sits directly above the next account number line.
+    for (j in (numIdx + 1) until minOf(lines.size, numIdx + 1 + MAX_BELOW_LINES)) {
+      if (j in accountLineIndices || (j + 1) in accountLineIndices) break
+      headerMatches[j]?.let { return it }
+    }
+    return null
+  }
+
+  private fun isHorizontallyAligned(a: LineBounds, b: LineBounds): Boolean =
+    minOf(a.right, b.right) - maxOf(a.left, b.left) > 0f
+
+  private fun isBetweenVertically(mid: LineBounds, upper: LineBounds, lower: LineBounds): Boolean =
+    mid.centerY > upper.centerY && mid.centerY < lower.centerY
+
+  private fun matchInstitution(
+    text: String,
+    fuzzyBank: ((String) -> Bank?)?,
+    fuzzyFintech: ((String) -> Fintech?)?,
+  ): InstitutionHit {
+    val exactBank = BankDirectory.findIn(text)
+    val exactFintech = FintechDirectory.findIn(text)
+    if (exactBank != null || exactFintech != null) {
+      return InstitutionHit(bank = exactBank, fintech = exactFintech)
+    }
+    return InstitutionHit(
+      bank = fuzzyBank?.invoke(text),
+      fintech = fuzzyFintech?.invoke(text),
+    )
+  }
+
+  private fun hasInstitution(c: NubanCandidate): Boolean = c.bank != null || c.fintech != null
+
+  private fun isBetterMatch(next: NubanCandidate, prev: NubanCandidate): Boolean =
+    next.confidence.ordinal < prev.confidence.ordinal ||
+      (next.confidence.ordinal == prev.confidence.ordinal && hasInstitution(next) && !hasInstitution(prev))
+
+  private fun countDigits(s: String): Int {
+    var n = 0
+    for (ch in s) if (ch in '0'..'9') n++
+    return n
+  }
+
   private fun normalize(raw: String): String? {
     val chars = raw.filter { it !in " -.+" }
     if (chars.count { it.isDigit() } < chars.length - 2) return null
@@ -272,7 +509,7 @@ object NubanExtractor {
     val phoneShaped = WalletNumber.isPhoneShaped(number)
     if (phoneShaped && ctx.fintech != null) return wallet(number, bareForm, ctx)
 
-    // A commercial bank is named but the checksum failed: likely a misread.
+    // A commercial bank / OFI is named but the checksum failed: likely a misread.
     if (bareForm && bank != null) {
       val fix = NubanValidator.singleDigitFix(bank.code, number)
       return if (fix != null || ctx.hasKeyword) {
@@ -297,16 +534,14 @@ object NubanExtractor {
       ctx.fintech != null -> Confidence.MEDIUM
       bareForm && ctx.hasKeyword -> Confidence.MEDIUM
       bareForm || ctx.hasKeyword -> Confidence.LOW
-      else -> return null // 0803... with no context is just a phone number
+      else -> return null
     }
     return NubanCandidate(number, Kind.WALLET, confidence, fintech = ctx.fintech)
   }
 }
 
 /**
- * Temporal filter over the last [window] frames. A number is reported once it has been seen in
- * [requiredHigh] frames (checksum-verified, HIGH) or [required] frames (everything else), and it
- * drops out again as it leaves the window. Not thread-safe: call from one thread only.
+ * Temporal filter over the last [window] frames. Not thread-safe: call from one thread only.
  */
 class FrameVoter(
   private val window: Int = 6,
@@ -315,7 +550,6 @@ class FrameVoter(
 ) {
   private val history = ArrayDeque<Map<String, NubanCandidate>>()
 
-  /** Submit every frame (including empty ones) so stale numbers age out. Returns stable numbers. */
   fun submit(found: List<NubanCandidate>): List<NubanCandidate> {
     history.addLast(found.associateBy { it.number })
     if (history.size > window) history.removeFirst()
@@ -326,7 +560,12 @@ class FrameVoter(
       for ((number, candidate) in frame) {
         counts[number] = (counts[number] ?: 0) + 1
         val prev = latest[number]
-        if (prev == null || candidate.confidence.ordinal < prev.confidence.ordinal) {
+        val hasName = candidate.bank != null || candidate.fintech != null
+        val prevHasName = prev != null && (prev.bank != null || prev.fintech != null)
+        if (prev == null ||
+          candidate.confidence.ordinal < prev.confidence.ordinal ||
+          (candidate.confidence.ordinal == prev.confidence.ordinal && hasName && !prevHasName)
+        ) {
           latest[number] = candidate
         }
       }
@@ -337,29 +576,67 @@ class FrameVoter(
         val need = if (c.confidence == Confidence.HIGH) requiredHigh else required
         (counts[c.number] ?: 0) >= need
       }
-      .sortedBy { it.confidence.ordinal } // HIGH first
+      .sortedWith(
+        compareBy<NubanCandidate>(
+          { it.confidence.ordinal },
+          { if (it.bank != null || it.fintech != null) 0 else 1 },
+        )
+      )
   }
 
   fun reset() = history.clear()
 }
 
-
 /**
- * Thread-safe single-result wrapper used by the camera screen: one confirmed number at a time.
- * [filter] runs on the analyzer thread, [reset] may be called from the UI thread.
+ * Thread-safe wrapper supporting both legacy single-result calls and multi-account positioned calls.
+ * [filter]/[filterMatches] run on the analyzer thread; [reset] may be called from the UI thread.
  */
 class NubanFilter(window: Int = 6, requiredHigh: Int = 2, required: Int = 3) {
   private val lock = Any()
   private val voter = FrameVoter(window, requiredHigh, required)
 
-  /** Processes full-frame OCR text; returns the best number once it has been stable across frames. */
+  /** Legacy single-result helper. */
   fun filter(frameText: String): NubanCandidate? {
     val found = if (frameText.isBlank()) emptyList()
     else NubanExtractor.extractFromLines(frameText.lines()).map { it.candidate }
-    return synchronized(lock) { voter.submit(found).firstOrNull() }   // HIGH confidence sorts first
+    return synchronized(lock) { voter.submit(found).firstOrNull() }
   }
 
-  /** True if [blockText] contains the confirmed [candidate] number. */
+  /** Multi-account live helper: returns all temporally confirmed matches currently visible in [lines]. */
+  fun filterMatches(
+    lines: List<PositionedLine>,
+    fuzzyBank: ((String) -> Bank?)? = null,
+    fuzzyFintech: ((String) -> Fintech?)? = null,
+  ): List<LineMatch> {
+    val current = if (lines.isEmpty()) emptyList()
+    else NubanExtractor.extractFromPositionedLines(lines, fuzzyBank, fuzzyFintech)
+    val byNumber = current.associateBy { it.candidate.number }
+    val stable = synchronized(lock) { voter.submit(current.map { it.candidate }) }
+
+    return stable
+      .mapNotNull { candidate ->
+        val lineIdx = byNumber[candidate.number]?.lineIndex ?: return@mapNotNull null
+        LineMatch(candidate, lineIdx)
+      }
+      .sortedWith(
+        compareBy<LineMatch>(
+          { it.candidate.confidence.ordinal },
+          { if (it.candidate.bank != null || it.candidate.fintech != null) 0 else 1 },
+          { lines[it.lineIndex].bounds?.top ?: it.lineIndex.toFloat() },
+          { it.candidate.number },
+        )
+      )
+  }
+
+  /** Multi-account still-image helper (no temporal voting). */
+  fun pickStillMatches(
+    lines: List<PositionedLine>,
+    fuzzyBank: ((String) -> Bank?)? = null,
+    fuzzyFintech: ((String) -> Fintech?)? = null,
+  ): List<LineMatch> =
+    if (lines.isEmpty()) emptyList()
+    else NubanExtractor.extractFromPositionedLines(lines, fuzzyBank, fuzzyFintech)
+
   fun matchesBlock(blockText: String, candidate: NubanCandidate): Boolean =
     NubanExtractor.containsNumber(blockText, candidate.number)
 

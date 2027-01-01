@@ -958,67 +958,31 @@ class PaddleOcrEngine(
 }
 
 /**
- * Thread-safe wrapper bridging PaddleOCR lines into existing NubanExtractor, NameMatcher, and FrameVoter
- * without editing Nuban.kt or NameMatcher.kt.
- * Uses requiredHigh = 1 so checksum-verified NUBANs confirm on the first clean frame.
+ * Multi-account wrapper bridging PaddleOCR lines into NubanExtractor + per-line NameMatcher.
  */
 class HandwritingNubanFilter(
   window: Int = 4,
   requiredHigh: Int = 1,
   required: Int = 2,
 ) {
-  private val lock = Any()
-  private val voter = FrameVoter(window, requiredHigh, required)
+  private val nubanFilter = NubanFilter(window, requiredHigh, required)
 
-  fun filter(lines: List<PaddleLine>): NubanCandidate? {
-    val found = extractCandidates(lines)
-    return synchronized(lock) { voter.submit(found).firstOrNull() }
-  }
+  fun filterMatches(lines: List<PaddleLine>): List<LineMatch> =
+    nubanFilter.filterMatches(
+      lines = lines.toPositionedLines(),
+      fuzzyBank = { NameMatcher.match(it).bank },
+      fuzzyFintech = { NameMatcher.match(it).fintech },
+    )
 
-  fun pickStill(lines: List<PaddleLine>): NubanCandidate? =
-    extractCandidates(lines).minByOrNull { it.confidence.ordinal }
+  fun pickStillMatches(lines: List<PaddleLine>): List<LineMatch> =
+    nubanFilter.pickStillMatches(
+      lines = lines.toPositionedLines(),
+      fuzzyBank = { NameMatcher.match(it).bank },
+      fuzzyFintech = { NameMatcher.match(it).fintech },
+    )
 
-  fun reset() = synchronized(lock) { voter.reset() }
+  fun reset() = nubanFilter.reset()
 
-  private fun extractCandidates(lines: List<PaddleLine>): List<NubanCandidate> {
-    if (lines.isEmpty()) return emptyList()
-    val rawLines = lines.map { it.text }
-    val enriched = enrichWithFuzzyName(rawLines)
-    val candidates = NubanExtractor.extractFromLines(enriched).map { it.candidate }
-    if (candidates.isNotEmpty()) return candidates
-
-    // Fallback: check rawText lines in case AUTO mode result provides matching context
-    val unchosenLines = lines.map { it.rawText }
-    val enrichedUnchosen = enrichWithFuzzyName(unchosenLines)
-    return NubanExtractor.extractFromLines(enrichedUnchosen).map { it.candidate }
-  }
-
-  /**
-   * If exact BankDirectory/FintechDirectory matching misses a slightly misspelled handwritten bank name
-   * (e.g. "ZENlTH BANK", "FRST BANK"), appends the unique best NameMatcher hit as context for NubanExtractor.
-   */
-  private fun enrichWithFuzzyName(lines: List<String>): List<String> {
-    val joined = lines.joinToString("\n")
-    if (BankDirectory.findIn(joined) != null || FintechDirectory.findIn(joined) != null) {
-      return lines
-    }
-    var best: NameMatch? = null
-    var tie = false
-    for (line in lines) {
-      val m = NameMatcher.match(line)
-      if (m.bank == null && m.fintech == null) continue
-      val prev = best
-      if (prev == null || m.distance < prev.distance) {
-        best = m
-        tie = false
-      } else if (m.distance == prev.distance &&
-        (m.bank?.code != prev.bank?.code || m.fintech?.name != prev.fintech?.name)
-      ) {
-        tie = true
-      }
-    }
-    if (best == null || tie) return lines
-    val canonical = best.bank?.name ?: best.fintech?.name ?: return lines
-    return lines + canonical
-  }
+  private fun List<PaddleLine>.toPositionedLines(): List<PositionedLine> =
+    map { PositionedLine(it.text, LineBounds(it.box.left, it.box.top, it.box.right, it.box.bottom)) }
 }

@@ -82,6 +82,9 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -227,17 +230,22 @@ fun CameraFlashlightApp() {
 // OCR analyzer (delegates NUBAN filtering to NubanFilter on workerExecutor)
 // ---------------------------------------------------------------------------
 
-/** One recognized text block. [box] is in preview-view pixels, or null if it couldn't be mapped. */
 data class OcrBlock(
   val text: String,
   val box: Rect?,
-  val matchesNuban: Boolean = false
+  val matchesNuban: Boolean = false,
+  val nubanNumber: String? = null,
 )
 
-/** Combined frame output containing raw OCR blocks and any confirmed NUBAN candidate. */
+data class DetectedNuban(
+  val candidate: NubanCandidate,
+  val box: Rect?,
+  val topY: Float = box?.top ?: Float.MAX_VALUE,
+)
+
 data class OcrScanResult(
   val blocks: List<OcrBlock>,
-  val nuban: NubanCandidate?
+  val nubans: List<DetectedNuban>,
 )
 
 class OcrAnalyzer(
@@ -312,24 +320,10 @@ class OcrAnalyzer(
         .addOnSuccessListener(workerExecutor) { visionText ->
           if (released.get()) return@addOnSuccessListener
           val size = viewSize()
-          val confirmedNuban = nubanFilter.filter(visionText.text)
+          val result = buildPrintedResult(visionText, imageW, imageH, size, still = false)
 
-          val textBlocks = visionText.textBlocks
-          val blocks = ArrayList<OcrBlock>(textBlocks.size)
-          for (i in 0 until textBlocks.size) {
-            val block = textBlocks[i]
-            val text = block.text
-            if (text.isNotBlank()) {
-              val trimmed = text.trim()
-              val box = block.boundingBox?.let { mapToView(it, imageW, imageH, size) }
-              val matchesNuban = confirmedNuban != null &&
-                  nubanFilter.matchesBlock(trimmed, confirmedNuban)
-              blocks.add(OcrBlock(trimmed, box, matchesNuban))
-            }
-          }
-
-          if (blocks.isNotEmpty() || confirmedNuban != null) {
-            onResult(OcrScanResult(blocks, confirmedNuban))
+          if (result.blocks.isNotEmpty() || result.nubans.isNotEmpty()) {
+            onResult(result)
           }
         }
         .addOnCompleteListener { imageProxy.close() }
@@ -337,6 +331,49 @@ class OcrAnalyzer(
       // Recognizer already closed or similar: never leak the frame.
       imageProxy.close()
     }
+  }
+
+  private fun buildPrintedResult(
+    visionText: com.google.mlkit.vision.text.Text,
+    imgW: Int,
+    imgH: Int,
+    size: IntSize,
+    still: Boolean,
+  ): OcrScanResult {
+    val positioned = ArrayList<PositionedLine>()
+    val viewRects = ArrayList<Rect?>()
+
+    for (block in visionText.textBlocks) {
+      for (line in block.lines) {
+        val bb = line.boundingBox
+        positioned += PositionedLine(
+          text = line.text,
+          bounds = bb?.let { LineBounds(it.left.toFloat(), it.top.toFloat(), it.right.toFloat(), it.bottom.toFloat()) },
+        )
+        viewRects += bb?.let { mapToView(it, imgW, imgH, size) }
+      }
+    }
+
+    val fuzzyBank: (String) -> Bank? = { NameMatcher.match(it).bank }
+    val fuzzyFintech: (String) -> Fintech? = { NameMatcher.match(it).fintech }
+    val matches = if (still) {
+      nubanFilter.pickStillMatches(positioned, fuzzyBank, fuzzyFintech)
+    } else {
+      nubanFilter.filterMatches(positioned, fuzzyBank, fuzzyFintech)
+    }
+
+    val firstMatchByLine = HashMap<Int, LineMatch>()
+    for (m in matches) firstMatchByLine.putIfAbsent(m.lineIndex, m)
+
+    val blocks = positioned.mapIndexed { idx, line ->
+      val num = firstMatchByLine[idx]?.candidate?.number
+      OcrBlock(line.text, viewRects[idx], matchesNuban = num != null, nubanNumber = num)
+    }
+    val nubans = matches.map { m ->
+      val rect = viewRects.getOrNull(m.lineIndex)
+      DetectedNuban(m.candidate, rect, topY = rect?.top ?: m.lineIndex.toFloat())
+    }
+    return OcrScanResult(blocks, nubans)
   }
 
   /** Handwriting path: YUV ROI inside dashed band -> PaddleOCR det+rec -> fuzzy bank + NUBAN filter. */
@@ -361,16 +398,21 @@ class OcrAnalyzer(
             output.lines.joinToString(" | ") { "${it.rawText}->${it.text}(${it.decodedMode})" }
       )
 
-      val confirmedNuban = handwritingFilter.filter(output.lines)
-      val blocks = output.lines.map { line ->
-        val rect = Rect(line.box.left, line.box.top, line.box.right, line.box.bottom)
-        val matches = confirmedNuban != null &&
-            NubanExtractor.containsNumber(line.text, confirmedNuban.number)
-        OcrBlock(line.text, rect, matches)
-      }
+      val matches = handwritingFilter.filterMatches(output.lines)
+      val firstMatchByLine = HashMap<Int, LineMatch>()
+      for (m in matches) firstMatchByLine.putIfAbsent(m.lineIndex, m)
 
-      if (blocks.isNotEmpty() || confirmedNuban != null) {
-        onResult(OcrScanResult(blocks, confirmedNuban))
+      val blocks = output.lines.mapIndexed { idx, line ->
+        val rect = Rect(line.box.left, line.box.top, line.box.right, line.box.bottom)
+        val num = firstMatchByLine[idx]?.candidate?.number
+        OcrBlock(line.text, rect, matchesNuban = num != null, nubanNumber = num)
+      }
+      val nubans = matches.map { m ->
+        val rect = blocks.getOrNull(m.lineIndex)?.box
+        DetectedNuban(m.candidate, rect, topY = rect?.top ?: m.lineIndex.toFloat())
+      }
+      if (blocks.isNotEmpty() || nubans.isNotEmpty()) {
+        onResult(OcrScanResult(blocks, nubans))
       }
     } catch (_: Exception) {
       // A bad frame must never crash the analyzer.
@@ -436,7 +478,9 @@ class OcrAnalyzer(
       output = engine.recognizeBitmap(bitmap, null)
     }
     val size = viewSize()
-    val nuban = handwritingFilter.pickStill(output.lines)
+    val matches = handwritingFilter.pickStillMatches(output.lines)
+    val firstMatchByLine = HashMap<Int, LineMatch>()
+    for (m in matches) firstMatchByLine.putIfAbsent(m.lineIndex, m)
 
     Log.d(
       "PaddleBench",
@@ -445,7 +489,7 @@ class OcrAnalyzer(
           output.lines.joinToString(" | ") { "${it.rawText}->${it.text}(${it.decodedMode})" }
     )
 
-    val blocks = output.lines.map { line ->
+    val blocks = output.lines.mapIndexed { idx, line ->
       val rect = mapToView(
         android.graphics.Rect(
           line.box.left.toInt(),
@@ -455,13 +499,19 @@ class OcrAnalyzer(
         ),
         bitmap.width, bitmap.height, size
       )
+      val num = firstMatchByLine[idx]?.candidate?.number
       OcrBlock(
         line.text,
         rect,
-        nuban != null && NubanExtractor.containsNumber(line.text, nuban.number)
+        matchesNuban = num != null,
+        nubanNumber = num,
       )
     }
-    return OcrScanResult(blocks, nuban)
+    val nubans = matches.map { m ->
+      val rect = blocks.getOrNull(m.lineIndex)?.box
+      DetectedNuban(m.candidate, rect, topY = rect?.top ?: m.lineIndex.toFloat())
+    }
+    return OcrScanResult(blocks, nubans)
   }
 
 
@@ -469,15 +519,8 @@ class OcrAnalyzer(
     recognizer.process(InputImage.fromBitmap(bitmap, 0))
       .addOnSuccessListener(workerExecutor) { visionText ->
         val size = viewSize()
-        val nuban = StillPrinted.pick(visionText.text.lines())
-        val blocks = ArrayList<OcrBlock>()
-        for (block in visionText.textBlocks) {
-          val text = block.text.trim()
-          if (text.isEmpty()) continue
-          val box = block.boundingBox?.let { mapToView(it, bitmap.width, bitmap.height, size) }
-          blocks.add(OcrBlock(text, box, nuban != null && NubanExtractor.containsNumber(text, nuban.number)))
-        }
-        onDone(OcrScanResult(blocks, nuban))
+        val result = buildPrintedResult(visionText, bitmap.width, bitmap.height, size, still = true)
+        onDone(result)
       }
       .addOnFailureListener(workerExecutor) { onDone(null) }
   }
@@ -555,7 +598,8 @@ fun CameraWithTorchAndOcrScreen() {
   var minZoomRatio by remember { mutableFloatStateOf(1f) }
   var maxZoomRatio by remember { mutableFloatStateOf(1f) }
   var blocks by remember { mutableStateOf<List<OcrBlock>>(emptyList()) }
-  var detectedNuban by remember { mutableStateOf<NubanCandidate?>(null) }
+  var detectedNubans by remember { mutableStateOf<List<DetectedNuban>>(emptyList()) }
+  var selectedNubanNumber by remember { mutableStateOf<String?>(null) }
   var lastTextAt by remember { mutableLongStateOf(0L) }
 
   // Merged Live + Capture state: live scans continuously until the shutter freezes a frame.
@@ -585,13 +629,14 @@ fun CameraWithTorchAndOcrScreen() {
       workerExecutor = executor,
       appContext = context.applicationContext,
       isPaused = { captured != null || scanning },
-      isLocked = { detectedNuban?.confidence == Confidence.HIGH },
+      isLocked = { detectedNubans.isNotEmpty() && detectedNubans.all { it.candidate.confidence == Confidence.HIGH } },
       isHandwriting = { handwritingMode },
       viewSize = { previewSize },
       onHandwritingUnavailable = { message ->
         ContextCompat.getMainExecutor(context).execute {
           handwritingMode = false
-          detectedNuban = null
+          detectedNubans = emptyList()
+          selectedNubanNumber = null
           Toast.makeText(context, message, Toast.LENGTH_LONG).show()
         }
       },
@@ -601,8 +646,8 @@ fun CameraWithTorchAndOcrScreen() {
             blocks = result.blocks
             lastTextAt = SystemClock.elapsedRealtime()
           }
-          if (result.nuban != null) {
-            detectedNuban = result.nuban
+          if (result.nubans.isNotEmpty()) {
+            detectedNubans = result.nubans
             lastTextAt = SystemClock.elapsedRealtime()
           }
         }
@@ -674,11 +719,12 @@ fun CameraWithTorchAndOcrScreen() {
   LaunchedEffect(Unit) {
     while (true) {
       delay(500.milliseconds)
-      if (captured == null && !scanning && (blocks.isNotEmpty() || detectedNuban != null) &&
+      if (captured == null && !scanning && (blocks.isNotEmpty() || detectedNubans.isNotEmpty()) &&
         SystemClock.elapsedRealtime() - lastTextAt > STALE_TEXT_MS
       ) {
         blocks = emptyList()
-        detectedNuban = null
+        detectedNubans = emptyList()
+        selectedNubanNumber = null
         nubanFilter.reset()
         analyzerRef?.resetHandwriting()
       }
@@ -687,8 +733,9 @@ fun CameraWithTorchAndOcrScreen() {
 
   fun showStill(result: OcrScanResult?) {
     blocks = result?.blocks ?: emptyList()
-    detectedNuban = result?.nuban
-    noResult = result?.nuban == null
+    detectedNubans = result?.nubans ?: emptyList()
+    selectedNubanNumber = detectedNubans.firstOrNull()?.candidate?.number
+    noResult = detectedNubans.isEmpty()
   }
 
   /** Reads the frozen photo in the active mode, keeping the sweep visible for a minimum time. */
@@ -717,7 +764,8 @@ fun CameraWithTorchAndOcrScreen() {
     noResult = false
     selectedIndex = null
     blocks = emptyList()
-    detectedNuban = null
+    detectedNubans = emptyList()
+    selectedNubanNumber = null
     lastTextAt = 0L
     stillResults.clear()
     nubanFilter.reset()
@@ -730,7 +778,8 @@ fun CameraWithTorchAndOcrScreen() {
     } else {
       selectedIndex = null
       blocks = emptyList()
-      detectedNuban = null
+      detectedNubans = emptyList()
+      selectedNubanNumber = null
       lastTextAt = 0L
       nubanFilter.reset()
       analyzerRef?.resetHandwriting()
@@ -746,7 +795,8 @@ fun CameraWithTorchAndOcrScreen() {
     noResult = false
     selectedIndex = null
     blocks = emptyList()
-    detectedNuban = null
+    detectedNubans = emptyList()
+    selectedNubanNumber = null
     nubanFilter.reset()
     analyzer.resetHandwriting()
     analyzer.capture(ic) { bitmap ->
@@ -775,13 +825,15 @@ fun CameraWithTorchAndOcrScreen() {
         showStill(stillResults[handwritingMode])
       } else {
         blocks = emptyList()
-        detectedNuban = null
+        detectedNubans = emptyList()
+        selectedNubanNumber = null
         noResult = false
         scanCaptured(still, handwritingMode)
       }
     } else {
       blocks = emptyList()
-      detectedNuban = null
+      detectedNubans = emptyList()
+      selectedNubanNumber = null
       lastTextAt = 0L
     }
   }
@@ -799,6 +851,9 @@ fun CameraWithTorchAndOcrScreen() {
   val selectedBlock = selectedIndex?.let { blocks.getOrNull(it) }
   val allText = remember(blocks) { blocks.joinToString("\n") { it.text } }
   val hasFlash = camera?.cameraInfo?.hasFlashUnit() == true
+  val activeNubanNumber = selectedNubanNumber
+    ?.takeIf { n -> detectedNubans.any { it.candidate.number == n } }
+    ?: detectedNubans.firstOrNull()?.candidate?.number
 
   Box(
     modifier = Modifier
@@ -865,7 +920,7 @@ fun CameraWithTorchAndOcrScreen() {
           } else {
             ViewfinderOverlay()
           }
-          if (detectedNuban == null) {
+          if (detectedNubans.isEmpty()) {
             Text(
               text = if (handwritingMode) {
                 "Place handwritten bank & number inside the box"
@@ -891,12 +946,19 @@ fun CameraWithTorchAndOcrScreen() {
             .fillMaxSize()
             .then(
               if (isFrozen && !scanning) {
-                Modifier.pointerInput(blocks) {
+                Modifier.pointerInput(blocks, detectedNubans) {
                   detectTapGestures { tapOffset ->
                     val hit = blocks.indexOfLast { it.box?.contains(tapOffset) == true }
-                    selectedIndex = when {
-                      hit == -1 || hit == selectedIndex -> null
-                      else -> hit
+                    if (hit == -1) {
+                      selectedIndex = null
+                      return@detectTapGestures
+                    }
+                    val tappedNuban = blocks[hit].nubanNumber
+                    if (tappedNuban != null && detectedNubans.size > 1) {
+                      selectedNubanNumber = tappedNuban
+                      selectedIndex = null
+                    } else {
+                      selectedIndex = if (hit == selectedIndex) null else hit
                     }
                   }
                 }
@@ -906,26 +968,32 @@ fun CameraWithTorchAndOcrScreen() {
             )
         ) {
           val selectedStroke = 3.dp.toPx()
+          val activeNubanStroke = 3.5.dp.toPx()
+          val secondaryNubanStroke = 2.dp.toPx()
           val defaultStroke = 1.5.dp.toPx()
-          val defaultColor = Color.White.copy(alpha = 0.8f)
-          val nubanColor = Color(0xFF00E676)
+          val defaultColor = Color.White.copy(alpha = 0.7f)
+          val activeNubanColor = Color(0xFF00E676)
+          val secondaryNubanColor = Color(0xFFFFD54F)
 
           blocks.forEachIndexed { index, block ->
             val r = block.box ?: return@forEachIndexed
             val selected = index == selectedIndex
+            val isActiveNuban = block.nubanNumber != null && block.nubanNumber == activeNubanNumber
+            val isSecondaryNuban = block.nubanNumber != null && !isActiveNuban
+
             val color = when {
               selected -> Color.Yellow
-              block.matchesNuban -> nubanColor
+              isActiveNuban -> activeNubanColor
+              isSecondaryNuban -> secondaryNubanColor
               else -> defaultColor
             }
-            drawRect(
-              color = color,
-              topLeft = r.topLeft,
-              size = r.size,
-              style = Stroke(
-                width = if (selected || block.matchesNuban) selectedStroke else defaultStroke
-              )
-            )
+            val width = when {
+              selected -> selectedStroke
+              isActiveNuban -> activeNubanStroke
+              isSecondaryNuban -> secondaryNubanStroke
+              else -> defaultStroke
+            }
+            drawRect(color = color, topLeft = r.topLeft, size = r.size, style = Stroke(width = width))
           }
         }
 
@@ -1031,8 +1099,7 @@ fun CameraWithTorchAndOcrScreen() {
     }
 
     // Bottom slot: Shutter when no result card is showing; NubanResultCard takes over when found.
-    val candidate = detectedNuban
-    if (candidate == null) {
+    if (detectedNubans.isEmpty()) {
       Box(
         modifier = Modifier
           .align(Alignment.BottomCenter)
@@ -1053,15 +1120,29 @@ fun CameraWithTorchAndOcrScreen() {
           .navigationBarsPadding()
           .padding(20.dp)
       ) {
-        NubanResultCard(
-          candidate = candidate,
-          isFrozen = isFrozen,
-          onCopyAccount = { copyText("NUBAN account number", it) },
-          onDismiss = { dismissResult() },
-          onVerify = { accountNum ->
-            Toast.makeText(context, "Verifying $accountNum...", Toast.LENGTH_SHORT).show()
-          }
-        )
+        if (detectedNubans.size > 1 && isFrozen) {
+          MultiNubanCard(
+            nubans = detectedNubans,
+            activeNumber = activeNubanNumber,
+            onSelect = { selectedNubanNumber = it },
+            onCopyAccount = { copyText("NUBAN account number", it) },
+            onDismiss = { dismissResult() },
+          )
+        } else {
+          val topCandidate = detectedNubans.first().candidate
+          val extraCount = if (!isFrozen) (detectedNubans.size - 1).coerceAtLeast(0) else 0
+          NubanResultCard(
+            candidate = topCandidate,
+            isFrozen = isFrozen,
+            extraCount = extraCount,
+            onPickAll = { takePhoto() },
+            onCopyAccount = { copyText("NUBAN account number", it) },
+            onDismiss = { dismissResult() },
+            onVerify = { accountNum ->
+              Toast.makeText(context, "Verifying $accountNum...", Toast.LENGTH_SHORT).show()
+            }
+          )
+        }
       }
     }
   }
@@ -1350,9 +1431,11 @@ private fun HandwritingBandOverlay() {
 }
 
 @Composable
-private fun NubanResultCard(
+internal fun NubanResultCard(
   candidate: NubanCandidate,
   isFrozen: Boolean,
+  extraCount: Int = 0,
+  onPickAll: () -> Unit = {},
   onCopyAccount: (String) -> Unit,
   onDismiss: () -> Unit,
   onVerify: (String) -> Unit
@@ -1498,6 +1581,167 @@ private fun NubanResultCard(
             text = "Copy Number",
             style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold)
           )
+        }
+      }
+
+      if (extraCount > 0) {
+        FilledTonalButton(
+          onClick = onPickAll,
+          shape = RoundedCornerShape(50.dp),
+          modifier = Modifier.fillMaxWidth()
+        ) {
+          Text(
+            text = "+$extraCount more found • Freeze to pick all",
+            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold)
+          )
+        }
+      }
+    }
+  }
+}
+
+@Composable
+internal fun MultiNubanCard(
+  nubans: List<DetectedNuban>,
+  activeNumber: String?,
+  onSelect: (String) -> Unit,
+  onCopyAccount: (String) -> Unit,
+  onDismiss: () -> Unit,
+) {
+  Surface(
+    color = Color(0xFF1C1C1E),
+    shape = RoundedCornerShape(28.dp),
+    tonalElevation = 12.dp,
+    modifier = Modifier.fillMaxWidth(),
+  ) {
+    Column(
+      modifier = Modifier.padding(horizontal = 18.dp, vertical = 16.dp),
+      verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+      ) {
+        Text(
+          text = "${nubans.size} ACCOUNTS FOUND",
+          style = MaterialTheme.typography.labelLarge.copy(
+            fontWeight = FontWeight.Bold,
+            letterSpacing = 1.2.sp,
+            fontSize = 12.sp,
+          ),
+          color = Color(0xFFA1A1AA),
+        )
+        Row(
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+          IconButton(
+            onClick = { /* More actions */ },
+            modifier = Modifier.size(28.dp),
+          ) {
+            Icon(
+              imageVector = Icons.Filled.MoreVert,
+              contentDescription = "More Actions",
+              tint = Color(0xFFA1A1AA),
+              modifier = Modifier.size(20.dp),
+            )
+          }
+          IconButton(
+            onClick = onDismiss,
+            modifier = Modifier.size(28.dp),
+          ) {
+            Icon(
+              imageVector = Icons.Filled.Close,
+              contentDescription = "Retake",
+              tint = Color(0xFFE4E4E7),
+              modifier = Modifier.size(20.dp),
+            )
+          }
+        }
+      }
+
+      Column(
+        modifier = Modifier
+          .fillMaxWidth()
+          .heightIn(max = 220.dp)
+          .verticalScroll(rememberScrollState()),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+      ) {
+        nubans.forEach { item ->
+          val c = item.candidate
+          val selected = c.number == activeNumber
+          val bankLabel = c.bank?.name?.uppercase()
+            ?: c.fintech?.name?.uppercase()
+            ?: if (c.kind == Kind.WALLET) "MOBILE WALLET" else "UNKNOWN BANK"
+
+          Surface(
+            onClick = { onSelect(c.number) },
+            shape = RoundedCornerShape(16.dp),
+            color = if (selected) Color(0xFF2B2B31) else Color(0xFF232327),
+            border = if (selected) BorderStroke(1.dp, Color(0xFF00E676)) else null,
+            modifier = Modifier.fillMaxWidth(),
+          ) {
+            Row(
+              modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+              Box(
+                modifier = Modifier
+                  .size(9.dp)
+                  .background(
+                    color = when (c.confidence) {
+                      Confidence.HIGH -> Color(0xFF00E676)
+                      Confidence.MEDIUM -> Color(0xFFFFAB40)
+                      Confidence.LOW -> Color(0xFFFF5252)
+                    },
+                    shape = RoundedCornerShape(50),
+                  )
+              )
+
+              Column(modifier = Modifier.weight(1f)) {
+                Text(
+                  text = c.number,
+                  style = MaterialTheme.typography.titleMedium.copy(
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = 1.2.sp,
+                  ),
+                  color = Color.White,
+                )
+                Text(
+                  text = bankLabel,
+                  style = MaterialTheme.typography.labelMedium,
+                  color = Color(0xFFA1A1AA),
+                  maxLines = 1,
+                  overflow = TextOverflow.Ellipsis,
+                )
+                c.suggestedFix?.let { fix ->
+                  Text(
+                    text = "Possible fix: $fix (tap to copy)",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Color(0xFFFFAB40),
+                    modifier = Modifier.clickable { onCopyAccount(fix) },
+                  )
+                }
+              }
+
+              IconButton(
+                onClick = { onCopyAccount(c.number) },
+                modifier = Modifier.size(36.dp),
+              ) {
+                Icon(
+                  imageVector = Icons.Filled.ContentCopy,
+                  contentDescription = "Copy ${c.number}",
+                  tint = Color(0xFFE4E4E7),
+                  modifier = Modifier.size(18.dp),
+                )
+              }
+            }
+          }
         }
       }
     }
