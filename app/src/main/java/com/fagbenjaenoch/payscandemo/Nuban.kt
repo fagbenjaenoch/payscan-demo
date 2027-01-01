@@ -71,43 +71,57 @@ object BankDirectory {
   val banks = listOf(
     Bank("044", "Access Bank", listOf("access bank")),
     Bank("023", "Citibank", listOf("citibank")),
-    Bank("050", "Ecobank", listOf("ecobank")),
-    Bank("070", "Fidelity Bank", listOf("fidelity")),
-    Bank("011", "First Bank", listOf("first bank", "firstbank")),
-    Bank("214", "FCMB", listOf("fcmb", "first city monument")),
-    Bank("058", "GTBank", listOf("gtb", "gtbank", "guaranty trust")),
-    Bank("030", "Heritage Bank", listOf("heritage bank")),
-    Bank("082", "Keystone Bank", listOf("keystone")),
-    Bank("076", "Polaris Bank", listOf("polaris")),
-    Bank("101", "Providus Bank", listOf("providus")),
-    Bank("221", "Stanbic IBTC", listOf("stanbic")),
-    Bank("068", "Standard Chartered", listOf("standard chartered")),
-    Bank("232", "Sterling Bank", listOf("sterling")),
+    Bank("050", "Ecobank", listOf("ecobank", "ecobank nigeria")),
+    Bank("070", "Fidelity Bank", listOf("fidelity bank", "fidelity")),
+    Bank("011", "First Bank", listOf("first bank", "firstbank", "fbn")),
+    Bank("214", "FCMB", listOf("fcmb", "first city monument", "first city monument bank")),
+    Bank("058", "GTBank", listOf("gtb", "gtbank", "guaranty trust", "guaranty trust bank")),
+    Bank("030", "Heritage Bank", listOf("heritage bank", "heritage")),
+    Bank("082", "Keystone Bank", listOf("keystone bank", "keystone")),
+    Bank("076", "Polaris Bank", listOf("polaris bank", "polaris")),
+    Bank("101", "Providus Bank", listOf("providus bank", "providus")),
+    Bank("221", "Stanbic IBTC", listOf("stanbic ibtc", "stanbic")),
+    Bank("068", "Standard Chartered", listOf("standard chartered", "standard chartered bank")),
+    Bank("232", "Sterling Bank", listOf("sterling bank", "sterling")),
     Bank("032", "Union Bank", listOf("union bank")),
     Bank("033", "UBA", listOf("uba", "united bank for africa")),
     Bank("215", "Unity Bank", listOf("unity bank")),
-    Bank("035", "Wema Bank", listOf("wema")),
-    Bank("057", "Zenith Bank", listOf("zenith")),
-    Bank("301", "Jaiz Bank", listOf("jaiz")),
-    Bank("102", "Titan Trust Bank", listOf("titan trust")),
-    Bank("103", "Globus Bank", listOf("globus")),
-    Bank("100", "SunTrust Bank", listOf("suntrust")),
-    // TODO: Verify against official CBN/NIBSS list before uncommenting:
-    // Bank("105", "PremiumTrust Bank", listOf("premium trust", "premiumtrust")),
-    // Bank("<6-digit-OFI-code>", "Jubilee Life Mortgage Bank", listOf("jubilee life", "jubilee mortgage")),
-    // Bank("<6-digit-OFI-code>", "Haggai Mortgage Bank", listOf("haggai mortgage", "haggai")),
+    Bank("035", "Wema Bank", listOf("wema bank", "wema")),
+    Bank("057", "Zenith Bank", listOf("zenith bank", "zenith")),
+    Bank("301", "Jaiz Bank", listOf("jaiz bank", "jaiz")),
+    Bank("102", "Titan Trust Bank", listOf("titan trust bank", "titan trust", "titan")),
+    Bank("103", "Globus Bank", listOf("globus bank", "globus")),
+    Bank("100", "SunTrust Bank", listOf("suntrust bank", "suntrust")),
+    Bank("105", "PremiumTrust Bank", listOf("premium trust bank", "premium trust", "premiumtrust")),
+    Bank("104", "Parallex Bank", listOf("parallex bank", "parallex")),
+    Bank("303", "Lotus Bank", listOf("lotus bank", "lotus")),
+    Bank("302", "TAJBank", listOf("taj bank", "tajbank", "taj")),
+    Bank("106", "Signature Bank", listOf("signature bank", "signature")),
+    Bank("107", "Optimus Bank", listOf("optimus bank", "optimus")),
+    Bank("304", "The Alternative Bank", listOf("alternative bank", "the alternative bank")),
+    Bank("090267", "Kuda MFB", listOf("kuda bank", "kuda", "kuda mfb")),
+    Bank("090115", "Moniepoint MFB", listOf("moniepoint mfb", "moniepoint", "monie point")),
+    Bank("090178", "FairMoney MFB", listOf("fairmoney bank", "fairmoney", "fair money", "fairmoney mfb")),
+    Bank("566", "VFD MFB", listOf("vfd bank", "vfd", "vfd mfb")),
+    Bank("565", "Carbon MFB", listOf("carbon bank", "carbon", "paylater")),
+    Bank("120001", "Momo PSB", listOf("momo psb", "momo", "mtn momo")),
+    Bank("120003", "SmartCash PSB", listOf("smartcash psb", "smartcash", "smart cash")),
+    Bank("120021", "9PSB", listOf("9psb", "9 payment service bank")),
   )
 
   private val index = AliasIndex(banks) { it.aliases }
   fun findIn(text: String): Bank? = index.findIn(text)
 }
 
-/** Fintechs whose account number is the customer's phone number minus the leading 0. Verify and extend. */
+/** Fintechs whose account number is the customer's phone number minus the leading 0 or supported digital wallets. */
 object FintechDirectory {
   val fintechs = listOf(
-    Fintech("OPay", listOf("opay")),
+    Fintech("OPay", listOf("opay", "paycom")),
     Fintech("PalmPay", listOf("palmpay", "palm pay")),
     Fintech("Moniepoint", listOf("moniepoint", "monie point")),
+    Fintech("Kuda", listOf("kuda")),
+    Fintech("PiggyVest", listOf("piggyvest", "pocket", "pocketapp")),
+    Fintech("Paga", listOf("paga")),
   )
 
   private val index = AliasIndex(fintechs) { it.aliases }

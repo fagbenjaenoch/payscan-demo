@@ -92,9 +92,17 @@ class DirectoriesTest {
     assertNull(FintechDirectory.findIn("nothing here"))
   }
 
-  @Test fun everyBankHasAThreeDigitCodeAndAnAlias() {
+  @Test fun newBanksAndFintechsAreFound() {
+    assertEquals("PremiumTrust Bank", BankDirectory.findIn("transfer to premium trust")?.name)
+    assertEquals("Kuda MFB", BankDirectory.findIn("kuda bank deposit")?.name)
+    assertEquals("Moniepoint MFB", BankDirectory.findIn("moniepoint mfb")?.name)
+    assertEquals("Momo PSB", BankDirectory.findIn("mtn momo")?.name)
+    assertEquals("PiggyVest", FintechDirectory.findIn("send to piggyvest")?.name)
+  }
+
+  @Test fun everyBankHasAThreeOrSixDigitCodeAndAnAlias() {
     for (b in BankDirectory.banks) {
-      assertEquals(b.name, 3, b.code.length)
+      assertTrue(b.name, b.code.length == 3 || b.code.length == 6)
       assertTrue(b.name, b.aliases.isNotEmpty())
     }
     assertEquals("codes must be unique", BankDirectory.banks.size, BankDirectory.banks.map { it.code }.toSet().size)
