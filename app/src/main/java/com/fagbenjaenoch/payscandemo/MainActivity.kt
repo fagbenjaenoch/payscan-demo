@@ -266,6 +266,7 @@ class OcrAnalyzer(
   fun release() = released.set(true)
 
   /** Clears handwriting frame-voting history (call alongside nubanFilter.reset()). */
+
   fun resetHandwriting() = handwritingFilter.reset()
 
   /** Run this on the analyzer executor, after [release], so it cannot overlap a frame. */
@@ -273,8 +274,6 @@ class OcrAnalyzer(
     paddleOcr?.close()
     paddleOcr = null
   }
-
-  fun resetHandwriting() = handwritingReader?.reset()
 
   @OptIn(ExperimentalGetImage::class)
   override fun analyze(imageProxy: ImageProxy) {
@@ -763,16 +762,9 @@ fun CameraWithTorchAndOcrScreen() {
     }
   }
 
-  fun selectCaptureMode(on: Boolean) {
-    if (on == captureMode) return
-    captureMode = on
-    clearStill()
-    nubanFilter.reset()
-    analyzerRef?.resetHandwriting()
-  }
-
-  fun toggleHandwriting() {
-    handwritingMode = !handwritingMode
+  fun switchHandwritingMode(toHandwriting: Boolean) {
+    if (toHandwriting == handwritingMode || scanning) return
+    handwritingMode = toHandwriting
     selectedIndex = null
     nubanFilter.reset()
     analyzerRef?.resetHandwriting()
